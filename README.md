@@ -266,6 +266,9 @@ JSON 請求／回覆）查詢；不讀 Thala 的 SQLite、不送任何寫入。c
 
 未設定或連不上時，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded，不會當掉；協定版本不符時顯示不相容。
 cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 身分改變時丟棄 cursor，重查 status 與 decision queue。
+因為協定 3 沒有「取目前通知序號」的查詢，重查後從 `oldest - 1` 接續並重播保留期內的事件（有些已反映在剛重查的 status 裡）；
+事件只是提示、處理端冪等，重播不改變結果——這是與規格「從目前的序號接續」的差異，細節見
+[`paulshaclaw/thala/consumer.py`](./paulshaclaw/thala/consumer.py) 的模組說明。cursor 檔讀寫失敗只在面板標示警告，不影響顯示。
 
 **安全 / 不入庫**：secret、token、個人狀態一律放 repo 外（`~/.config/...`、`~/.agents/...`）。請勿把任何真實密鑰、內網主機名、客戶 / 專案代號寫進 repo。
 

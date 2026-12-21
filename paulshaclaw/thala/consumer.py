@@ -13,6 +13,18 @@
 每次 ``sync`` 先查 ``runtime_status`` 比對 ``db_identity`` 與
 ``runtime_instance_id``，再決定能不能用保存的 cursor；身分缺失時無法確認
 相同，保守地重新取得狀態。cursor 只在一頁事件處理完之後才保存。
+
+**resync 的接續點（與規格「從目前的序號接續」的差異）**：monitor 協定 3 沒有
+「取目前通知序號」的查詢——``status``／``runtime_status`` 都不帶通知序號，
+``events`` 的 ``next`` 只回到這一頁的最後一筆。因此 resync 從 ``CursorExpired``
+的 ``oldest - 1``（沒有收到 CursorExpired 時，以 ``events(after=0, limit=0)`` 只驗
+retention 取得同一個接續點）接續，並重播保留期內的事件；其中有些早於剛重查的
+snapshot、已反映在 authority 裡。這樣做結果仍正確：事件只是提示，handler 必須冪等
+（cockpit 的 handler 只標記哪些 claim 需要重查），重播只是多做一次已做過的標記；
+代價是 resync 後一次性的重播量（單輪最多 ``max_pages × page_limit`` 筆，其餘下一輪
+接續）。反過來，若改成「跳過保留期、從最新序號接續」，在沒有序號查詢的前提下只能
+靠猜，可能漏掉 snapshot 之後的事件，所以不採用。身分缺失時每一輪都必定 resync，
+這時只保存接續點、不重播，避免每輪重播整段保留期。
 """
 from __future__ import annotations
 
