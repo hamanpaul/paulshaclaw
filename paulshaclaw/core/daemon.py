@@ -7,16 +7,16 @@ import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
 
-import paulsha_cortex.control.client as control_client
 from paulshaclaw.core.config import AppConfig, load_config
 from paulshaclaw.core.command_dispatcher import CommandDispatcher
 from paulshaclaw.core.command_registry import CommandRegistry, CommandSpec, load_default_command_registry
 from paulshaclaw.core import bro_queue
 from paulshaclaw.core.tmate import TmateManager
+from paulshaclaw.thala.monitor import ThalaMonitorClient
+from paulshaclaw.thala.poller import query_jobs_view
+from paulshaclaw.thala.view import format_status_text
 
 
 # Foreground commands that mark a tmux pane as an idle shell `/agent start` may
@@ -26,56 +26,47 @@ _IDLE_SHELL_COMMANDS = frozenset(
 )
 
 
-class CoordinatorClient(Protocol):
-    def create_job(self, *, phase: str, scope: str, payload: dict[str, object]) -> dict[str, object]:
-        """Create a minimal coordinator job."""
+#: M6 WP-C8：舊的寫入入口一律停用，只回明確訊息，不建立請求、不觸發舊服務。
+DISPATCH_DISABLED_MESSAGE = (
+    "/dispatch <task_id> 已停用（Thala M6）：paulshaclaw 不再建立派工請求，"
+    "也不觸發任何舊編排服務。送件與派工請由主 agent 直接操作 Thala；"
+    "`/dispatch %<pane> <訊息>` 仍可把文字送到 tmux pane。"
+)
+MANAGER_TICK_DISABLED_MESSAGE = (
+    "/manager tick 已停用（Thala M6）：paulshaclaw 只經唯讀 consumer 入口查詢 Thala，"
+    "不送出 tick 或任何寫入請求。狀態請用 /manager status。"
+)
 
 
-class ManagerClient(Protocol):
-    def read_status(self) -> dict[str, object]:
-        """Read the current manager status snapshot."""
-
-    def submit_request(self, req_type: str, args: dict[str, object], requested_by: str) -> str:
-        """Submit a manager request and return its request id."""
-
-    def poll_done(self, req_id: str, timeout: float, poll_interval: float = 0.5) -> dict[str, object] | None:
-        """Wait briefly for a done record and return it when present."""
-
-
-@dataclass
-class LocalCoordinator:
-    """Test-only fallback coordinator for direct daemon and unit-test wiring."""
-
-    counter: int = 0
-
-    def create_job(self, *, phase: str, scope: str, payload: dict[str, object]) -> dict[str, object]:
-        self.counter += 1
-        return {
-            "job_id": f"local-{self.counter}",
-            "phase": phase,
-            "scope": scope,
-            "payload": payload,
-        }
+def disabled_entrypoint(entrypoint: str, text: str, **extra: object) -> dict[str, object]:
+    """停用入口的統一回覆（Telegram 與 CLI 都直接顯示 text）。"""
+    payload: dict[str, object] = {
+        "ok": False,
+        "kind": "disabled",
+        "entrypoint": entrypoint,
+        "text": text,
+    }
+    payload.update(extra)
+    return payload
 
 
 class PaulShiaBroDaemon:
-    MANAGER_TICK_TIMEOUT_SECONDS = 15.0
-    MANAGER_TICK_POLL_INTERVAL_SECONDS = 0.5
+    #: bot 狀態查詢對 Thala 每次最多補查幾個 job 的 inspect（stage／persona／agent_model）。
+    STATUS_MAX_INSPECTS = 10
 
     def __init__(
         self,
         config: AppConfig,
-        coordinator: CoordinatorClient | None = None,
         command_registry: CommandRegistry | None = None,
         tmate_manager: TmateManager | None = None,
-        manager_client: ManagerClient | None = None,
+        thala_client: ThalaMonitorClient | None = None,
     ) -> None:
         self.config = config
-        self.coordinator = coordinator or LocalCoordinator()
         self.command_registry = command_registry or load_default_command_registry()
         tmate_timeout = self.command_registry.get("/tmate").func_call.timeout_seconds or 3600
         self.tmate_manager = tmate_manager or TmateManager(timeout_seconds=tmate_timeout)
-        self.manager_client = manager_client or control_client
+        # WP-C7：狀態查詢只經 thala 的唯讀 consumer 入口（PSC_THALA_CONSUMER_SOCKET）。
+        self.thala_client = thala_client or ThalaMonitorClient.from_env()
         self._cockpit_pane_id = next((pane.pane_id for pane in self.config.pane_assignments if pane.title == "cockpit"), None)
         self._agent_pane_id: str | None = None
         # `/agent attach %N` 固定的控制 agent pane；優先於自動偵測，只存記憶體，
@@ -382,19 +373,8 @@ class PaulShiaBroDaemon:
         }
 
     def dispatch(self, task_id: str) -> dict[str, object]:
-        payload = dict(self.config.coordinator.default_payload)
-        payload["task_id"] = task_id
-        job = self.coordinator.create_job(
-            phase=self.config.coordinator.phase,
-            scope=task_id,
-            payload=payload,
-        )
-        return {
-            "ok": True,
-            "job_id": job["job_id"],
-            "phase": job["phase"],
-            "scope": job["scope"],
-        }
+        """WP-C8：派工入口已停用；不建立任何請求、不呼叫任何編排後端。"""
+        return disabled_entrypoint("dispatch", DISPATCH_DISABLED_MESSAGE, task_id=task_id)
 
     def _handle_help_command(self, args: list[str], command: CommandSpec) -> dict[str, object]:
         if len(args) > 1:
@@ -438,26 +418,18 @@ class PaulShiaBroDaemon:
 
         action = args[0] if args else "status"
         if action == "status":
+            view = query_jobs_view(self.thala_client, max_inspects=self.STATUS_MAX_INSPECTS)
             return {
                 "ok": True,
                 "kind": "manager",
                 "action": "status",
-                "text": self._format_manager_status(self.manager_client.read_status()),
+                "source": "thala",
+                "state": view.state,
+                "text": format_status_text(view),
             }
         if action == "tick":
-            req_id = self.manager_client.submit_request("tick", {}, "telegram")
-            done = self.manager_client.poll_done(
-                req_id,
-                timeout=self.MANAGER_TICK_TIMEOUT_SECONDS,
-                poll_interval=self.MANAGER_TICK_POLL_INTERVAL_SECONDS,
-            )
-            return {
-                "ok": True,
-                "kind": "manager",
-                "action": "tick",
-                "req_id": req_id,
-                "text": self._format_manager_tick_result(req_id, done),
-            }
+            # WP-C8：不送 tick、不等任何回覆。
+            return disabled_entrypoint("manager_tick", MANAGER_TICK_DISABLED_MESSAGE)
         raise ValueError("/manager 只接受 status/tick")
 
     def _handle_agent_command(self, args: list[str], command: CommandSpec) -> dict[str, object]:
@@ -559,95 +531,6 @@ class PaulShiaBroDaemon:
 
         raise ValueError("/agent 只接受 start/startf/attach/detach/stop/status")
 
-    def _format_manager_status(self, status: dict[str, object]) -> str:
-        daemon = status.get("daemon")
-        daemon = daemon if isinstance(daemon, dict) else {}
-        ready = list(status.get("ready", []))
-        held = list(status.get("held", []))
-        in_flight = list(status.get("in_flight", []))
-        recent_done = list(status.get("recent_done", []))
-        attention = list(status.get("attention", []))
-        lines = [
-            "manager status",
-            f"updated_at: {status.get('updated_at') or '--'}",
-            f"daemon: pid={daemon.get('pid', '--')} idle={daemon.get('idle', '--')} last_tick_at={daemon.get('last_tick_at', '--')}",
-            f"ready({len(ready)}): {', '.join(str(item) for item in ready) if ready else '--'}",
-            f"held({len(held)}): {self._format_manager_held_items(held)}",
-            f"in_flight({len(in_flight)}): {self._format_manager_items(in_flight, state_key='state')}",
-            f"attention({len(attention)}): {self._format_manager_items(attention, state_key='job_state')}",
-            f"recent_done({len(recent_done)}): {self._format_manager_items(recent_done, state_key='gate_status')}",
-        ]
-        if status.get("degraded"):
-            lines.insert(1, f"degraded: {status.get('degraded_reason') or '--'}")
-        return "\n".join(lines)
-
-    def _format_manager_items(self, items: list[object], *, state_key: str) -> str:
-        rendered: list[str] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            identity = self._manager_text(item, "slice_id", "work_id", "run_id")
-            state = self._manager_text(item, state_key, "gate_state", "slice_state", "state")
-            text = f"{identity}({state})"
-            run_status = self._manager_text(item, "run_status")
-            if run_status != "unknown":
-                text += f" run_status={run_status}"
-            blocking = item.get("blocking_reason")
-            reason = self._manager_text(blocking, "detail", "reason") if isinstance(blocking, dict) else "unknown"
-            if reason == "unknown":
-                reason = self._manager_text(item, "reason", "gate_reason")
-            if reason != "unknown" or state in {"failed", "error", "blocked", "needs_human"}:
-                text += f" reason={reason}"
-            actions = item.get("next_actions")
-            if isinstance(actions, list):
-                choices = [action for action in actions if isinstance(action, str) and action]
-                if choices:
-                    text += f" next_actions={'|'.join(choices)}"
-            hint = self._manager_text(item, "next_step_hint")
-            if hint != "unknown":
-                text += f" next_step_hint={hint}"
-            rendered.append(text)
-        return ", ".join(rendered) if rendered else "--"
-
-    @staticmethod
-    def _manager_text(item: dict[str, object], *keys: str) -> str:
-        for key in keys:
-            value = item.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return "unknown"
-
-    def _format_manager_held_items(self, items: list[object]) -> str:
-        rendered: list[str] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            reasons = item.get("reasons", [])
-            first_reason = reasons[0] if isinstance(reasons, list) and reasons else "--"
-            rendered.append(f"{item.get('slice_id', '--')}({first_reason})")
-        return ", ".join(rendered) if rendered else "--"
-
-    def _format_manager_tick_result(self, req_id: str, done: dict[str, object] | None) -> str:
-        if done is None:
-            return "queued, check /manager status"
-        status = self._manager_text(done, "status")
-        if status == "error":
-            return f"manager tick: error\nreq_id: {req_id}\nerror: {self._manager_text(done, 'error')}"
-
-        result = done.get("result")
-        parts: list[str] = []
-        if isinstance(result, dict):
-            for key in ("dispatch_skipped", "dispatched", "completed", "errors", "reaped"):
-                value = result.get(key)
-                if value in (None, [], {}):
-                    continue
-                if isinstance(value, list):
-                    parts.append(f"{key}={len(value)}")
-                else:
-                    parts.append(f"{key}={value}")
-        detail = ", ".join(parts) if parts else "result: unknown"
-        return f"manager tick: {status}\nreq_id: {req_id}\n{detail}"
-
     def handle_command(self, command: str) -> dict[str, object]:
         return self.command_dispatcher.execute(command)
 
@@ -669,7 +552,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(json.dumps(result, ensure_ascii=False))
-    return 0
+    # 停用的寫入入口（WP-C8）：照樣印出訊息，但以非零結束碼讓腳本看得出沒有執行。
+    return 1 if result.get("kind") == "disabled" else 0
 
 
 if __name__ == "__main__":

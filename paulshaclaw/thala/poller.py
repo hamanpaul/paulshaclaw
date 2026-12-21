@@ -70,6 +70,65 @@ def default_cursor_path(env: Mapping[str, str] | None = None) -> Path:
     return paths.state_path("thala-consumer", "cockpit-cursor.json")
 
 
+def view_for_error(exc: BaseException) -> JobsView:
+    """把查詢失敗轉成面板可顯示的狀態（不含任何憑證或 payload）。"""
+    if isinstance(exc, ThalaNotConfigured):
+        return unavailable_view(STATE_NOT_CONFIGURED, str(exc))
+    if isinstance(exc, IncompatibleProtocol):
+        return unavailable_view(STATE_INCOMPATIBLE, str(exc), supported_protocol=exc.supported)
+    if isinstance(exc, ThalaUnavailable):
+        return unavailable_view(STATE_UNAVAILABLE, str(exc))
+    if isinstance(exc, MonitorReplyError):
+        return unavailable_view(STATE_DEGRADED, f"thala monitor error: {exc.code}")
+    if isinstance(exc, ThalaMonitorError):
+        return unavailable_view(STATE_DEGRADED, str(exc))
+    return unavailable_view(STATE_DEGRADED, f"內部錯誤：{exc.__class__.__name__}")
+
+
+def inspect_jobs(
+    session: MonitorSession,
+    snapshot: StatusSnapshot,
+    cache: "OrderedDict[JobRef, JobDetail] | dict[JobRef, JobDetail]",
+    max_inspects: int,
+) -> dict[JobRef, str]:
+    """對未結案 claim 的執行中／等待啟動 job 補查 inspect；回傳 job → claim 對照。"""
+    budget = max_inspects
+    claim_of: dict[JobRef, str] = {}
+    for claim in snapshot.claims:
+        if claim.closure is not None:
+            continue
+        for ref in (*claim.running_jobs, *claim.pending_launch):
+            claim_of[ref] = claim.claim
+            if ref in cache or budget <= 0:
+                continue
+            budget -= 1
+            try:
+                cache[ref] = session.inspect_job(claim.claim, ref)
+            except MonitorReplyError:
+                continue  # NotFound／ViewUnavailable：該 job 顯示 "--"
+    return claim_of
+
+
+def query_jobs_view(
+    client: ThalaMonitorClient,
+    *,
+    max_inspects: int = DEFAULT_MAX_INSPECTS,
+    now: float | None = None,
+) -> JobsView:
+    """一次性查詢（bot 狀態查詢用）：status＋decision queue＋必要的 inspect。永不拋例外。"""
+    if not client.configured:
+        return unavailable_view(STATE_NOT_CONFIGURED, "PSC_THALA_CONSUMER_SOCKET")
+    try:
+        with client.session() as session:
+            snapshot = session.status()
+            queue = session.decision_queue()
+            details: dict[JobRef, JobDetail] = {}
+            inspect_jobs(session, snapshot, details, max_inspects)
+    except Exception as exc:  # noqa: BLE001
+        return view_for_error(exc)
+    return build_jobs_view(snapshot, queue, details, now=now)
+
+
 class ClaimEventTracker:
     """consumer handler：事件只當提示，標記哪些 claim 需要重新查詢（冪等）。"""
 
@@ -183,18 +242,8 @@ class ThalaJobsPoller:
         try:
             with self.client.session() as session:
                 view = self._poll_session(session)
-        except ThalaNotConfigured as exc:
-            view = unavailable_view(STATE_NOT_CONFIGURED, str(exc))
-        except IncompatibleProtocol as exc:
-            view = unavailable_view(STATE_INCOMPATIBLE, str(exc), supported_protocol=exc.supported)
-        except ThalaUnavailable as exc:
-            view = unavailable_view(STATE_UNAVAILABLE, str(exc))
-        except MonitorReplyError as exc:
-            view = unavailable_view(STATE_DEGRADED, f"thala monitor error: {exc.code}")
-        except ThalaMonitorError as exc:
-            view = unavailable_view(STATE_DEGRADED, str(exc))
         except Exception as exc:  # noqa: BLE001 - 背景執行緒不可死，也不可拖垮 UI
-            view = unavailable_view(STATE_DEGRADED, f"內部錯誤：{exc.__class__.__name__}")
+            view = view_for_error(exc)
         return self._publish(view)
 
     def _poll_session(self, session: MonitorSession) -> JobsView:
@@ -221,20 +270,6 @@ class ThalaJobsPoller:
             self._jobs.pop(ref, None)
 
     def _inspect_jobs(self, session: MonitorSession, snapshot: StatusSnapshot) -> None:
-        budget = self.max_inspects
-        claim_refs: dict[JobRef, str] = {}
-        for claim in snapshot.claims:
-            if claim.closure is not None:
-                continue
-            for ref in (*claim.running_jobs, *claim.pending_launch):
-                claim_refs[ref] = claim.claim
-                if ref in self._jobs or budget <= 0:
-                    continue
-                budget -= 1
-                try:
-                    self._jobs[ref] = session.inspect_job(claim.claim, ref)
-                except MonitorReplyError:
-                    continue  # NotFound／ViewUnavailable：該 job 顯示 "--"
-        self._claim_of = claim_refs
+        self._claim_of = inspect_jobs(session, snapshot, self._jobs, self.max_inspects)
         while len(self._jobs) > JOB_CACHE_LIMIT:
             self._jobs.popitem(last=False)

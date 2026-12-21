@@ -791,135 +791,51 @@ class TelegramListenerTests(unittest.TestCase):
 
 
 class ListenerBuildTests(unittest.TestCase):
-    def test_build_dispatch_guard_daemon_installs_unavailable_coordinator(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.json"
-            config_path.write_text(
-                json.dumps(
-                    {
-                        "daemon_name": "psc",
-                        "default_project": "demo",
-                        "allowed_user_ids": [7],
-                        "coordinator": {"phase": "stage1", "default_payload": {}},
-                        "pane_assignments": [
-                            {"pane_id": "%0", "title": "cockpit", "task_id": "task-1", "status": "ready"}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+    def _config_path(self, tmpdir: str, *, backend: str | None = None) -> Path:
+        coordinator: dict[str, object] = {"phase": "stage1", "default_payload": {}}
+        if backend is not None:
+            coordinator["backend"] = backend
+        config_path = Path(tmpdir) / "config.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "daemon_name": "psc",
+                    "default_project": "demo",
+                    "allowed_user_ids": [7],
+                    "coordinator": coordinator,
+                    "pane_assignments": [
+                        {"pane_id": "%0", "title": "cockpit", "task_id": "task-1", "status": "ready"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return config_path
 
-            config = load_config(config_path=str(config_path))
+    def test_build_dispatch_guard_daemon_has_no_coordinator_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = load_config(config_path=str(self._config_path(tmpdir)))
             daemon = listener_module.build_dispatch_guard_daemon(config)
 
-            self.assertIsInstance(daemon.coordinator, listener_module.UnavailableCoordinator)
+            self.assertFalse(hasattr(daemon, "coordinator"))
+            self.assertFalse(hasattr(listener_module, "ControlPlaneCoordinator"))
 
-    def test_build_listener_uses_unavailable_coordinator(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.json"
-            config_path.write_text(
-                json.dumps(
-                    {
-                        "daemon_name": "psc",
-                        "default_project": "demo",
-                        "allowed_user_ids": [7],
-                        "coordinator": {"phase": "stage1", "default_payload": {}},
-                        "pane_assignments": [
-                            {"pane_id": "%0", "title": "cockpit", "task_id": "task-1", "status": "ready"}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+    def test_legacy_coordinator_backends_no_longer_change_dispatch(self) -> None:
+        # M6：config 的 coordinator.backend（control／local）與 PSC_COORDINATOR_BACKEND
+        # 都不再選擇編排後端；/dispatch <task_id> 一律回停用訊息。
+        for backend, env in ((None, {}), ("control", {}), ("local", {}), (None, {"PSC_COORDINATOR_BACKEND": "control"})):
+            with self.subTest(backend=backend, env=env), tempfile.TemporaryDirectory() as tmpdir:
+                with mock.patch.dict(os.environ, env, clear=False):
+                    listener = build_listener(
+                        config_path=str(self._config_path(tmpdir, backend=backend)),
+                        settings=BotSettings(token="fake-token"),
+                        client=RecordingClient([]),
+                    )
+                response = listener.router.handle_message(user_id=7, text="/dispatch task-1")
 
-            listener = build_listener(
-                config_path=str(config_path),
-                settings=BotSettings(token="fake-token"),
-                client=RecordingClient([]),
-            )
-
-            response = listener.router.handle_message(user_id=7, text="/dispatch task-1")
-
-            self.assertFalse(response["ok"])
-            self.assertIn("coordinator backend 未設定", response["message"])
-
-    def test_build_listener_uses_control_plane_coordinator_when_backend_control(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.json"
-            config_path.write_text(
-                json.dumps(
-                    {
-                        "daemon_name": "psc",
-                        "default_project": "demo",
-                        "allowed_user_ids": [7],
-                        "coordinator": {"phase": "stage1", "backend": "control", "default_payload": {}},
-                        "pane_assignments": [
-                            {"pane_id": "%0", "title": "cockpit", "task_id": "task-1", "status": "ready"}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            listener = build_listener(
-                config_path=str(config_path),
-                settings=BotSettings(token="fake-token"),
-                client=RecordingClient([]),
-            )
-
-            self.assertIsInstance(listener.router.daemon.coordinator, listener_module.ControlPlaneCoordinator)
-
-    def test_build_listener_env_override_selects_control_plane_coordinator(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.json"
-            config_path.write_text(
-                json.dumps(
-                    {
-                        "daemon_name": "psc",
-                        "default_project": "demo",
-                        "allowed_user_ids": [7],
-                        "coordinator": {"phase": "stage1", "default_payload": {}},
-                        "pane_assignments": [
-                            {"pane_id": "%0", "title": "cockpit", "task_id": "task-1", "status": "ready"}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            with mock.patch.dict(os.environ, {"PSC_COORDINATOR_BACKEND": "control"}, clear=False):
-                listener = build_listener(
-                    config_path=str(config_path),
-                    settings=BotSettings(token="fake-token"),
-                    client=RecordingClient([]),
-                )
-
-            self.assertIsInstance(listener.router.daemon.coordinator, listener_module.ControlPlaneCoordinator)
-
-    def test_build_listener_rejects_test_only_local_backend(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = Path(tmpdir) / "config.json"
-            config_path.write_text(
-                json.dumps(
-                    {
-                        "daemon_name": "psc",
-                        "default_project": "demo",
-                        "allowed_user_ids": [7],
-                        "coordinator": {"phase": "stage1", "backend": "local", "default_payload": {}},
-                        "pane_assignments": [
-                            {"pane_id": "%0", "title": "cockpit", "task_id": "task-1", "status": "ready"}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            with self.assertRaisesRegex(ValueError, "test-only"):
-                build_listener(
-                    config_path=str(config_path),
-                    settings=BotSettings(token="fake-token"),
-                    client=RecordingClient([]),
-                )
+                self.assertTrue(response["ok"])
+                self.assertIn("/dispatch <task_id> 已停用", response["message"])
+                self.assertEqual(response["result"]["kind"], "disabled")
 
     def test_build_listener_routes_agent_messages_without_chat_backend_and_keeps_dispatch_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -954,10 +870,10 @@ class ListenerBuildTests(unittest.TestCase):
             self.assertTrue(chat_response["ok"])
             self.assertEqual(chat_response["message"], "…")
             route_mock.assert_called_once_with(user_id=7, text="請說明目前進度", pane_id=None)
-            self.assertFalse(dispatch_response["ok"])
-            self.assertIn("coordinator backend 未設定", dispatch_response["message"])
+            self.assertTrue(dispatch_response["ok"])
+            self.assertIn("/dispatch <task_id> 已停用", dispatch_response["message"])
 
-    def test_dispatch_through_listener_returns_coordinator_not_configured(self) -> None:
+    def test_dispatch_through_listener_returns_disabled_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "config.json"
             config_path.write_text(
@@ -995,8 +911,8 @@ class ListenerBuildTests(unittest.TestCase):
             )
 
             self.assertEqual(len(client.sent_messages), 1)
-            self.assertIn("coordinator backend 未設定", client.sent_messages[0]["text"])
-            self.assertNotIn("local-", client.sent_messages[0]["text"])
+            self.assertIn("/dispatch <task_id> 已停用", client.sent_messages[0]["text"])
+            self.assertNotIn("已派工", client.sent_messages[0]["text"])
 
 
 class ListenerMainTests(unittest.TestCase):

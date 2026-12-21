@@ -35,10 +35,10 @@
     {
       "name": "/dispatch",
       "usage": "/dispatch <task_id>|<pane_id> <message>",
-      "summary": "派工到 coordinator，或送訊息到 tmux pane",
+      "summary": "送訊息到 tmux pane（派工到 task_id 已於 Thala M6 停用）",
       "telegram_menu": {
         "command": "dispatch",
-        "description": "派工或送訊息到 pane",
+        "description": "送訊息到 pane（派工已停用）",
         "enabled": true
       },
       "func_call": {
@@ -64,10 +64,10 @@
     {
       "name": "/manager",
       "usage": "/manager [status|tick]",
-      "summary": "查看或觸發 persona manager",
+      "summary": "查看 Thala 編排狀態（tick 已於 Thala M6 停用）",
       "telegram_menu": {
         "command": "manager",
-        "description": "查看或觸發 manager",
+        "description": "查看 Thala 編排狀態",
         "enabled": true
       },
       "func_call": {

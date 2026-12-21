@@ -20,9 +20,9 @@ class CommandRegistryTests(unittest.TestCase):
             [
                 {"command": "help", "description": "列出可用命令"},
                 {"command": "status", "description": "顯示 runtime 狀態"},
-                {"command": "dispatch", "description": "派工或送訊息到 pane"},
+                {"command": "dispatch", "description": "送訊息到 pane（派工已停用）"},
                 {"command": "tmate", "description": "管理 tmate remote access"},
-                {"command": "manager", "description": "查看或觸發 manager"},
+                {"command": "manager", "description": "查看 Thala 編排狀態"},
                 {"command": "agent", "description": "管理控制 agent"},
             ],
         )
@@ -101,7 +101,7 @@ class CommandRegistryTests(unittest.TestCase):
         registry = load_default_command_registry()
         help_text = registry.render_help()
         self.assertIn("/help [command] - 列出可用命令，或顯示單一命令用法", help_text)
-        self.assertIn("/manager [status|tick] - 查看或觸發 persona manager", help_text)
+        self.assertIn("/manager [status|tick] - 查看 Thala 編排狀態（tick 已於 Thala M6 停用）", help_text)
         self.assertIn("/agent [start %pane|startf %pane|attach %pane|detach|stop|status] - 管理控制 agent session（claude-gemma4 或 attach 既有 pane）", help_text)
         self.assertIn("/tmate [status|start|stop]", registry.render_help("/tmate"))
         self.assertEqual(registry.render_help("tmate"), registry.render_help("/tmate"))

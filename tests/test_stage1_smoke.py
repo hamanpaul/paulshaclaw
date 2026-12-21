@@ -15,25 +15,6 @@ from paulshaclaw.core.daemon import PaulShiaBroDaemon
 from paulshaclaw.tui.view import render_pane_task_view
 
 
-class FakeCoordinator:
-    def __init__(self) -> None:
-        self.calls = []
-
-    def create_job(self, *, phase: str, scope: str, payload: dict[str, object]) -> dict[str, object]:
-        self.calls.append(
-            {
-                "phase": phase,
-                "scope": scope,
-                "payload": payload,
-            }
-        )
-        return {
-            "job_id": f"job-{len(self.calls)}",
-            "phase": phase,
-            "scope": scope,
-        }
-
-
 class FakeTmateManager:
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -53,38 +34,6 @@ class FakeTmateManager:
     def cleanup_idle(self) -> dict[str, object]:
         self.calls.append("cleanup_idle")
         return {"ok": True, "kind": "tmate", "state": "stopped", "running": False}
-
-
-class FakeManagerClient:
-    def __init__(
-        self,
-        *,
-        status_payload: dict[str, object] | None = None,
-        done_payload: dict[str, object] | None = None,
-    ) -> None:
-        self.status_payload = status_payload or {
-            "updated_at": "2026-07-03T12:00:00+00:00",
-            "daemon": {"pid": 1234, "last_tick_at": "2026-07-03T11:59:00+00:00", "idle": False},
-            "ready": ["slice-a"],
-            "in_flight": [{"slice_id": "slice-b", "state": "running"}],
-            "recent_done": [{"slice_id": "slice-c", "gate_status": "passed"}],
-            "degraded": False,
-            "degraded_reason": None,
-        }
-        self.done_payload = done_payload
-        self.calls: list[tuple[str, object]] = []
-
-    def read_status(self) -> dict[str, object]:
-        self.calls.append(("read_status", None))
-        return self.status_payload
-
-    def submit_request(self, req_type: str, args: dict[str, object], requested_by: str) -> str:
-        self.calls.append(("submit_request", (req_type, args, requested_by)))
-        return "req-1"
-
-    def poll_done(self, req_id: str, timeout: float, poll_interval: float = 0.5) -> dict[str, object] | None:
-        self.calls.append(("poll_done", (req_id, timeout, poll_interval)))
-        return self.done_payload
 
 
 def write_config_file() -> Path:
@@ -138,7 +87,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_daemon_loads_config_and_returns_status(self) -> None:
         config_path = self.make_config_path()
         config = load_config(config_path=config_path)
-        daemon = PaulShiaBroDaemon(config=config, coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=config)
 
         result = daemon.handle_command("/status")
 
@@ -186,17 +135,16 @@ class Stage1SmokeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "config.daemon_name 缺失"):
             load_config(config_path=config_path)
 
-    def test_dispatch_command_calls_coordinator(self) -> None:
+    def test_dispatch_command_is_disabled(self) -> None:
         config_path = self.make_config_path()
-        coordinator = FakeCoordinator()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=coordinator)
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         result = daemon.handle_command("/dispatch stage1-smoke")
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["job_id"], "job-1")
-        self.assertEqual(coordinator.calls[0]["scope"], "stage1-smoke")
-        self.assertEqual(coordinator.calls[0]["payload"]["source"], "stage1-smoke")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["kind"], "disabled")
+        self.assertEqual(result["entrypoint"], "dispatch")
+        self.assertIn("已停用", result["text"])
 
     def test_sample_config_file_loads(self) -> None:
         sample_config = Path(__file__).resolve().parents[1] / "config" / "paulshaclaw-stage1.sample.json"
@@ -219,7 +167,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_telegram_router_rejects_unauthorized_user(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         rejected = router.handle_message(user_id=9999, text="/status")
@@ -232,7 +180,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_telegram_router_surfaces_invalid_command(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         result = router.handle_message(user_id=1001, text="/unknown")
@@ -240,16 +188,16 @@ class Stage1SmokeTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("不支援的指令", result["message"])
 
-    def test_telegram_router_dispatches_authorized_command(self) -> None:
+    def test_telegram_router_reports_dispatch_disabled(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         result = router.handle_message(user_id=1001, text="/dispatch stage1-smoke")
 
         self.assertTrue(result["ok"])
-        self.assertIn("job-1", result["message"])
-        self.assertEqual(result["result"]["scope"], "stage1-smoke")
+        self.assertIn("/dispatch <task_id> 已停用", result["message"])
+        self.assertEqual(result["result"]["kind"], "disabled")
 
     def _isolate_bro_queue_root(self) -> None:
         """#88：route_to_agent 現在會落地 bro-queue 檔案，測試不能碰真的
@@ -263,7 +211,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_daemon_route_to_agent_sends_message_when_agent_running(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         self._isolate_bro_queue_root()
 
         with (
@@ -279,7 +227,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_daemon_route_to_agent_returns_fallback_when_agent_stopped(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._agent_pane_id = "%9"
 
         with (
@@ -295,7 +243,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_daemon_route_to_agent_explicit_pane_id_bypasses_autodetect(self) -> None:
         """#88 對 #34 留的介面：pane_id 顯式指定時信任呼叫端、不再自動偵測。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         self._isolate_bro_queue_root()
 
         with (
@@ -313,7 +261,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_daemon_route_to_agent_pane_id_none_keeps_autodetect_default(self) -> None:
         """回歸：不給 pane_id 時，行為與升級前完全一致（自動偵測）。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         self._isolate_bro_queue_root()
 
         with (
@@ -331,7 +279,7 @@ class Stage1SmokeTest(unittest.TestCase):
         """#88 核心修復：pane 忙碌／無回應（capture 驗不到訊息）時，不能再回一句
         看起來成功的「…」——訊息也必須還留在佇列上，不是無聲蒸發。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         self._isolate_bro_queue_root()
 
         with (
@@ -353,7 +301,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_daemon_route_to_agent_queued_message_is_delivered_by_a_later_flush(self) -> None:
         """佇列消化後真的送達：pane 從忙碌恢復 idle 後，之前排隊的訊息要能補送。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         self._isolate_bro_queue_root()
 
         with (
@@ -379,7 +327,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_daemon_route_to_agent_still_raises_on_hard_tmux_failure(self) -> None:
         """tmux 本身壞掉（非 pane 忙碌）維持既有硬失敗語意，不吞成「已排入佇列」。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         self._isolate_bro_queue_root()
 
         with (
@@ -391,7 +339,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_telegram_router_routes_authorized_non_slash_text_to_agent(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         with mock.patch.object(daemon, "route_to_agent", return_value="…") as route_mock:
@@ -403,7 +351,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_telegram_router_surfaces_non_slash_agent_routing_error(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         with mock.patch.object(daemon, "route_to_agent", side_effect=ValueError("tmux not found")):
@@ -414,7 +362,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_telegram_router_keeps_authorized_slash_command_on_daemon_path(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         with mock.patch.object(daemon, "route_to_agent") as route_mock:
@@ -426,7 +374,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_telegram_router_rejects_unauthorized_non_slash_text_before_agent_routing(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         with mock.patch.object(daemon, "route_to_agent") as route_mock:
@@ -448,7 +396,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_help_command_lists_runtime_commands(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         result = router.handle_message(user_id=1001, text="/help")
@@ -459,116 +407,40 @@ class Stage1SmokeTest(unittest.TestCase):
         self.assertIn("/tmate [status|start|stop]", result["message"])
         self.assertIn("/dispatch <task_id>|<pane_id> <message>", result["message"])
 
-    def test_manager_status_command_renders_status_summary(self) -> None:
+    def test_manager_status_command_reports_thala_not_configured(self) -> None:
         config_path = self.make_config_path()
-        manager_client = FakeManagerClient()
-        daemon = PaulShiaBroDaemon(
-            config=load_config(config_path=config_path),
-            coordinator=FakeCoordinator(),
-            manager_client=manager_client,
-        )
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         result = router.handle_message(user_id=1001, text="/manager status")
 
         self.assertTrue(result["ok"])
-        self.assertIn("manager status", result["message"])
-        self.assertIn("slice-a", result["message"])
-        self.assertEqual(manager_client.calls, [("read_status", None)])
-
-    def test_manager_status_command_renders_held_summary(self) -> None:
-        config_path = self.make_config_path()
-        manager_client = FakeManagerClient(
-            status_payload={
-                "updated_at": "2026-07-03T12:00:00+00:00",
-                "daemon": {"pid": 1234, "last_tick_at": "2026-07-03T11:59:00+00:00", "idle": False},
-                "ready": ["slice-a"],
-                "held": [{"slice_id": "slice-held", "reasons": ["dispatch-hold", "deps-unsatisfied:slice-dep"]}],
-                "in_flight": [{"slice_id": "slice-b", "state": "running"}],
-                "recent_done": [{"slice_id": "slice-c", "gate_status": "passed"}],
-                "degraded": False,
-                "degraded_reason": None,
-            }
-        )
-        daemon = PaulShiaBroDaemon(
-            config=load_config(config_path=config_path),
-            coordinator=FakeCoordinator(),
-            manager_client=manager_client,
-        )
-        router = TelegramCommandRouter(daemon=daemon)
-
-        result = router.handle_message(user_id=1001, text="/manager status")
-
-        self.assertTrue(result["ok"])
-        self.assertIn("held(1): slice-held(dispatch-hold)", result["message"])
-        self.assertEqual(manager_client.calls, [("read_status", None)])
+        self.assertIn("thala status", result["message"])
+        self.assertIn("未設定", result["message"])
+        self.assertEqual(result["result"]["source"], "thala")
 
     def test_manager_bare_command_defaults_to_status(self) -> None:
         config_path = self.make_config_path()
-        manager_client = FakeManagerClient()
-        daemon = PaulShiaBroDaemon(
-            config=load_config(config_path=config_path),
-            coordinator=FakeCoordinator(),
-            manager_client=manager_client,
-        )
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         result = daemon.handle_command("/manager")
 
         self.assertEqual(result["kind"], "manager")
         self.assertEqual(result["action"], "status")
-        self.assertEqual(manager_client.calls, [("read_status", None)])
 
-    def test_manager_tick_short_polls_done_record(self) -> None:
+    def test_manager_tick_is_disabled(self) -> None:
         config_path = self.make_config_path()
-        manager_client = FakeManagerClient(
-            done_payload={
-                "req_id": "req-1",
-                "status": "ok",
-                "result": {"dispatched": ["slice-a"], "completed": [], "errors": []},
-            }
-        )
-        daemon = PaulShiaBroDaemon(
-            config=load_config(config_path=config_path),
-            coordinator=FakeCoordinator(),
-            manager_client=manager_client,
-        )
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         router = TelegramCommandRouter(daemon=daemon)
 
         result = router.handle_message(user_id=1001, text="/manager tick")
 
         self.assertTrue(result["ok"])
-        self.assertIn("manager tick: ok", result["message"])
-        self.assertIn("dispatched=1", result["message"])
-        self.assertEqual(
-            manager_client.calls,
-            [
-                ("submit_request", ("tick", {}, "telegram")),
-                ("poll_done", ("req-1", 15.0, 0.5)),
-            ],
-        )
-
-    def test_manager_tick_falls_back_to_queued_on_timeout(self) -> None:
-        config_path = self.make_config_path()
-        manager_client = FakeManagerClient(done_payload=None)
-        daemon = PaulShiaBroDaemon(
-            config=load_config(config_path=config_path),
-            coordinator=FakeCoordinator(),
-            manager_client=manager_client,
-        )
-        router = TelegramCommandRouter(daemon=daemon)
-
-        result = router.handle_message(user_id=1001, text="/manager tick")
-
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["message"], "queued, check /manager status")
+        self.assertIn("/manager tick 已停用", result["message"])
 
     def test_manager_command_rejects_unknown_action(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(
-            config=load_config(config_path=config_path),
-            coordinator=FakeCoordinator(),
-            manager_client=FakeManagerClient(),
-        )
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with self.assertRaisesRegex(ValueError, "/manager 只接受 status/tick"):
             daemon.handle_command("/manager nope")
@@ -578,7 +450,6 @@ class Stage1SmokeTest(unittest.TestCase):
         tmate_manager = FakeTmateManager()
         daemon = PaulShiaBroDaemon(
             config=load_config(config_path=config_path),
-            coordinator=FakeCoordinator(),
             tmate_manager=tmate_manager,
         )
         router = TelegramCommandRouter(daemon=daemon)
@@ -591,7 +462,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_status_reports_running_state(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch.object(daemon, "_detect_agent_process", return_value=("%9", 4242)):
             result = daemon.handle_command("/agent status")
@@ -605,7 +476,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_status_reports_stopped_state(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._agent_pane_id = "%9"
 
         with mock.patch.object(daemon, "_detect_agent_process", return_value=None):
@@ -621,7 +492,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_start_returns_existing_process_without_creating_new_pane(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._cockpit_pane_id = "%1"
 
         with (
@@ -640,7 +511,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_start_launches_in_given_pane(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with (
             mock.patch.object(daemon, "_detect_agent_process", return_value=None),
@@ -659,7 +530,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_startf_launches_force_flag(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with (
             mock.patch.object(daemon, "_detect_agent_process", return_value=None),
@@ -676,7 +547,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_stop_sends_exit_and_clears_agent_pane(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._agent_pane_id = "%9"
 
         with (
@@ -697,7 +568,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_stop_reports_running_when_exit_does_not_take_effect_immediately(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._agent_pane_id = "%9"
 
         with (
@@ -718,7 +589,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_stop_returns_already_stopped_when_no_agent_exists(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch.object(daemon, "_detect_agent_process", return_value=None):
             result = daemon.handle_command("/agent stop")
@@ -731,7 +602,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_start_errors_when_no_pane_given(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch.object(daemon, "_detect_agent_process", return_value=None):
             with self.assertRaisesRegex(ValueError, "pane id"):
@@ -739,7 +610,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_start_errors_when_pane_arg_missing_percent_prefix(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch.object(daemon, "_detect_agent_process", return_value=None):
             with self.assertRaisesRegex(ValueError, "% 開頭"):
@@ -747,7 +618,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_start_rejects_multiple_pane_args(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch.object(daemon, "_detect_agent_process", return_value=None):
             with self.assertRaisesRegex(ValueError, "一個 pane id"):
@@ -755,7 +626,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_start_refuses_when_target_pane_is_busy(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "display-message", "-p", "-t", "%7", "#{pane_current_command}"]:
@@ -773,7 +644,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_start_errors_when_target_pane_is_inaccessible(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with (
             mock.patch.object(daemon, "_detect_agent_process", return_value=None),
@@ -784,7 +655,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_attach_pins_pane_running_an_agent(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch.object(daemon, "_pane_current_command", return_value="claude"):
             result = daemon.handle_command("/agent attach %160")
@@ -799,7 +670,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_agent_attach_rejects_idle_shell_pane(self) -> None:
         """attach 到 shell 會讓 Telegram 文字被當 shell 指令執行，必須擋下。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         # login shell 會被 tmux 回報成 `-bash`；比對前要和 `/agent start` 一樣正規化。
         for current_command in ("bash", "-bash", "ZSH"):
@@ -812,7 +683,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_attach_rejects_missing_pane(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch.object(daemon, "_pane_current_command", return_value=None):
             with self.assertRaisesRegex(ValueError, "不存在或無法存取"):
@@ -822,7 +693,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_attach_requires_exactly_one_percent_pane_id(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         for command, pattern in (
             ("/agent attach", "pane id"),
@@ -837,7 +708,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_detach_clears_attachment(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._attached_pane_id = "%160"
 
         result = daemon.handle_command("/agent detach")
@@ -850,7 +721,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_detach_reports_already_detached(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         result = daemon.handle_command("/agent detach")
 
@@ -860,7 +731,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_detach_rejects_arguments(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._attached_pane_id = "%160"
 
         with self.assertRaisesRegex(ValueError, "不接受參數"):
@@ -870,7 +741,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_agent_status_reports_attached_pane_without_autodetect(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._attached_pane_id = "%160"
 
         for current_command, state in (("claude", "running"), ("bash", "stopped"), (None, "stopped")):
@@ -889,7 +760,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_daemon_route_to_agent_uses_attached_pane_without_autodetect(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._attached_pane_id = "%160"
         self._isolate_bro_queue_root()
 
@@ -908,7 +779,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_daemon_route_to_agent_refuses_when_attached_pane_has_no_agent(self) -> None:
         """agent 結束後 pane 退回 shell（或 pane 消失）時，不得把訊息打進去。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._attached_pane_id = "%160"
         self._isolate_bro_queue_root()
 
@@ -930,7 +801,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_daemon_route_to_agent_explicit_pane_id_overrides_attachment(self) -> None:
         """#34 reply-to 指定的 pane 比 attach 更具體，維持優先。"""
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._attached_pane_id = "%160"
         self._isolate_bro_queue_root()
 
@@ -945,7 +816,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_detect_agent_process_returns_none_when_tmux_is_unavailable(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with mock.patch("paulshaclaw.core.daemon.subprocess.run", side_effect=FileNotFoundError):
             result = daemon._detect_agent_process()
@@ -954,7 +825,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_detect_agent_process_returns_none_when_no_agent_process_exists(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
@@ -984,7 +855,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_detect_agent_process_returns_pane_and_pid_for_nested_agent_process(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
@@ -1008,7 +879,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_detect_agent_process_prefers_agent_over_proxy_process(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
@@ -1043,7 +914,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_detect_agent_process_returns_pane_and_pid_when_pane_root_is_agent(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
@@ -1060,7 +931,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_agent_start_sources_launch_command_from_env_override(self) -> None:
         # #125 解耦：agent argv 來源 = PSC_AGENT_COMMAND env（不再借 atomizer config）
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         with (
             mock.patch.object(daemon, "_detect_agent_process", return_value=None),
@@ -1076,7 +947,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_detect_agent_process_uses_shared_command_override(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1 101\n", stderr="")
@@ -1094,7 +965,7 @@ class Stage1SmokeTest(unittest.TestCase):
 
     def test_detect_agent_process_does_not_match_legacy_agent_when_command_is_overridden(self) -> None:
         config_path = self.make_config_path()
-        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path), coordinator=FakeCoordinator())
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1 101\n", stderr="")
