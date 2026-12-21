@@ -51,8 +51,10 @@ def disabled_entrypoint(entrypoint: str, text: str, **extra: object) -> dict[str
 
 
 class PaulShiaBroDaemon:
-    #: bot 狀態查詢對 Thala 每次最多補查幾個 job 的 inspect（stage／persona／agent_model）。
-    STATUS_MAX_INSPECTS = 10
+    #: bot 狀態查詢在 listener 的輪詢迴圈裡同步執行：整體期限 3 秒（含連線與所有請求），
+    #: 最多補查 5 個 job 的 inspect（stage／persona／agent_model），逾時回部分結果或降級訊息。
+    STATUS_DEADLINE_SECONDS = 3.0
+    STATUS_MAX_INSPECTS = 5
 
     def __init__(
         self,
@@ -418,7 +420,11 @@ class PaulShiaBroDaemon:
 
         action = args[0] if args else "status"
         if action == "status":
-            view = query_jobs_view(self.thala_client, max_inspects=self.STATUS_MAX_INSPECTS)
+            view = query_jobs_view(
+                self.thala_client,
+                max_inspects=self.STATUS_MAX_INSPECTS,
+                deadline_seconds=self.STATUS_DEADLINE_SECONDS,
+            )
             return {
                 "ok": True,
                 "kind": "manager",

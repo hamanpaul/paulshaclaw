@@ -117,24 +117,54 @@ def inspect_jobs(
     return claim_of
 
 
+#: 整體期限快到時保留這麼多秒不再補查 inspect，讓已拿到的結果能及時回傳。
+INSPECT_DEADLINE_MARGIN_SECONDS = 0.3
+
+
 def query_jobs_view(
     client: ThalaMonitorClient,
     *,
     max_inspects: int = DEFAULT_MAX_INSPECTS,
+    deadline_seconds: float | None = None,
     now: float | None = None,
 ) -> JobsView:
-    """一次性查詢（bot 狀態查詢用）：status＋decision queue＋必要的 inspect。永不拋例外。"""
+    """一次性查詢（bot 狀態查詢用）：status＋decision queue＋必要的 inspect。永不拋例外。
+
+    ``deadline_seconds`` 是整體期限（連線＋所有請求）：status／decision queue 沒在期限內
+    拿到就回降級訊息；之後的 inspect 只在期限內盡量補，逾時或碰到上限就回部分結果並註明。
+    """
     if not client.configured:
         return unavailable_view(STATE_NOT_CONFIGURED, "PSC_THALA_CONSUMER_SOCKET")
+    snapshot: StatusSnapshot | None = None
+    queue: tuple[DecisionItem, ...] | None = None
+    details: dict[JobRef, JobDetail] = {}
+    warnings: list[str] = []
     try:
-        with client.session() as session:
+        with client.session(deadline_seconds=deadline_seconds) as session:
             snapshot = session.status()
             queue = session.decision_queue()
-            details: dict[JobRef, JobDetail] = {}
-            inspect_jobs(session, snapshot, details, max_inspects)
+
+            def near_deadline() -> bool:
+                remaining = session.remaining()
+                return remaining is not None and remaining < INSPECT_DEADLINE_MARGIN_SECONDS
+
+            try:
+                inspect_jobs(session, snapshot, details, max_inspects, near_deadline)
+            except ThalaUnavailable:
+                warnings.append("補查 job 細節時逾時，只顯示部分結果")
     except Exception as exc:  # noqa: BLE001
-        return view_for_error(exc)
-    return build_jobs_view(snapshot, queue, details, now=now)
+        if snapshot is None or queue is None:
+            return view_for_error(exc)
+    wanted = {
+        ref
+        for claim in snapshot.claims
+        if claim.closure is None
+        for ref in (*claim.running_jobs, *claim.pending_launch)
+    }
+    missing = len(wanted - set(details))
+    if missing and not warnings:
+        warnings.append(f"{missing} 個 job 沒有細節（查無、期限或上限），顯示 --")
+    return build_jobs_view(snapshot, queue, details, now=now, warnings=tuple(warnings))
 
 
 class ClaimEventTracker:

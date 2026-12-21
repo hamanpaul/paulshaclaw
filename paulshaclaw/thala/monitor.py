@@ -570,9 +570,12 @@ class MonitorSession:
         protocol: int,
         supported_protocols: tuple[int, ...],
         clock: Callable[[], float] = time.monotonic,
+        deadline: float | None = None,
     ) -> None:
         self._sock = sock
         self._timeout = timeout
+        #: 整個 session 的期限（clock 的絕對時間）；每個請求的期限不超過它。
+        self.deadline = deadline
         self._buffer = bytearray()
         self._broken = False
         self._clock = clock
@@ -616,12 +619,20 @@ class MonitorSession:
             raise socket.timeout("thala monitor request deadline")
         return remaining
 
+    def remaining(self) -> float | None:
+        """距離 session 整體期限還有幾秒；沒有整體期限回 None。"""
+        if self.deadline is None:
+            return None
+        return self.deadline - self._clock()
+
     def _exchange(self, query: Mapping[str, object], protocol: int) -> object:
         request = {"protocol": protocol, "query": dict(query)}
         payload = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
         if len(payload) > MAX_JSON_LINE:
             raise ThalaMonitorError("monitor request exceeds 4 MiB")
         deadline = self._clock() + self._timeout
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
         try:
             self._send_line(payload, deadline)
             self.requests_sent += 1
@@ -799,11 +810,14 @@ class ThalaMonitorClient:
         return bool(self.socket_path)
 
     @contextmanager
-    def session(self) -> Iterator[MonitorSession]:
+    def session(self, deadline_seconds: float | None = None) -> Iterator[MonitorSession]:
+        """開一條連線；``deadline_seconds`` 限制整個 session（連線＋所有請求）的總時間。"""
         if not self.socket_path:
             raise ThalaNotConfigured(f"未設定 thala consumer socket（{SOCKET_ENV}）")
+        deadline = None if deadline_seconds is None else self._clock() + max(float(deadline_seconds), 0.0)
+        connect_timeout = self.timeout if deadline is None else min(self.timeout, max(deadline - self._clock(), 0.001))
         try:
-            sock = self._connect(self.socket_path, self.timeout)
+            sock = self._connect(self.socket_path, connect_timeout)
         except socket.timeout as exc:
             raise ThalaUnavailable("連線 thala consumer socket 逾時") from exc
         except FileNotFoundError as exc:
@@ -818,6 +832,7 @@ class ThalaMonitorClient:
             protocol=self.protocol,
             supported_protocols=self.supported_protocols,
             clock=self._clock,
+            deadline=deadline,
         )
         try:
             yield session
