@@ -19,6 +19,7 @@ from paulshaclaw.thala.monitor import (
     DecisionItem,
     IncompatibleProtocol,
     JobDetail,
+    Malformed,
     JobRef,
     MonitorReplyError,
     MonitorSession,
@@ -82,6 +83,12 @@ def view_for_error(exc: BaseException) -> JobsView:
         return unavailable_view(STATE_INCOMPATIBLE, str(exc), supported_protocol=exc.supported)
     if isinstance(exc, ThalaUnavailable):
         return unavailable_view(STATE_UNAVAILABLE, str(exc))
+    if isinstance(exc, Malformed):
+        # Thala 的回覆超過 4 MiB 單行上限時改回 Malformed（status 含已結案 claim、會成長）；
+        # 協定問題另案處理，這裡只把可能原因寫明，方便辨識。
+        return unavailable_view(
+            STATE_DEGRADED, "thala monitor error: malformed（可能是回覆過大：超過 4 MiB 單行上限時 Thala 改回 Malformed）"
+        )
     if isinstance(exc, MonitorReplyError):
         return unavailable_view(STATE_DEGRADED, f"thala monitor error: {exc.code}")
     if isinstance(exc, ThalaMonitorError):

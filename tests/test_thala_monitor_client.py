@@ -280,3 +280,70 @@ def test_client_never_sends_write_shaped_queries() -> None:
         for token in source.split('{"query": "')[1:]
     }
     assert sent <= names
+
+
+# -- 4 MiB 單行邊界（server.rs write_reply：len + 1 > MAX 改回 Malformed） -------------
+
+from paulshaclaw.thala.monitor import MAX_JSON_LINE, Malformed, ThalaMonitorError  # noqa: E402
+
+
+def _runtime_reply_of_size(total: int) -> bytes:
+    prefix = b'{"runtime_status":{"runtime_instance_id":"'
+    suffix = b'"}}\n'
+    return prefix + b"a" * (total - len(prefix) - len(suffix)) + suffix
+
+
+def test_reply_of_exactly_max_line_including_newline_is_accepted():
+    reply = _runtime_reply_of_size(MAX_JSON_LINE)
+    assert len(reply) == MAX_JSON_LINE  # = server 允許的最大回覆（JSON 長度 + 1 == MAX）
+    with FakeMonitorServer() as server:
+        server.overrides["runtime_status"] = lambda query: reply
+        summary = ThalaMonitorClient(server.path, timeout=5).runtime_status()
+    assert len(summary.identity.runtime_instance_id or "") == MAX_JSON_LINE - len(b'{"runtime_status":{"runtime_instance_id":""}}\n')
+
+
+def test_reply_one_byte_over_max_line_is_rejected_as_too_large():
+    with FakeMonitorServer() as server:
+        server.overrides["runtime_status"] = lambda query: _runtime_reply_of_size(MAX_JSON_LINE + 1)
+        with pytest.raises(ThalaUnavailable, match="回覆過大"):
+            ThalaMonitorClient(server.path, timeout=5).runtime_status()
+
+
+def test_unterminated_oversized_reply_fails_fast_not_by_timeout():
+    with FakeMonitorServer() as server:
+        server.overrides["runtime_status"] = lambda query: b"a" * MAX_JSON_LINE  # 沒有換行、之後也不再送
+        started = time.monotonic()
+        with pytest.raises(ThalaUnavailable, match="回覆過大"):
+            ThalaMonitorClient(server.path, timeout=10).runtime_status()
+        assert time.monotonic() - started < 5
+
+
+def _status_request_bytes(claim: str) -> int:
+    import json as _json
+
+    return len(_json.dumps({"protocol": 3, "query": {"query": "status", "claim": claim}}, separators=(",", ":")).encode()) + 1
+
+
+def test_request_line_boundary_matches_client_rs():
+    """client.rs：bytes.len() + 1 > MAX 拒送；含換行正好 MAX 位元組可以送出。"""
+    base = _status_request_bytes("")
+    exact = "c" * (MAX_JSON_LINE - base)
+    assert _status_request_bytes(exact) == MAX_JSON_LINE
+    with FakeMonitorServer() as server:
+        client = ThalaMonitorClient(server.path, timeout=5)
+        with pytest.raises(NotFound):  # 送得出去，server 查無此 claim
+            client.status(exact)
+        with pytest.raises(ThalaMonitorError, match="exceeds 4 MiB"):
+            client.status(exact + "c")
+        assert len(server.queries("status")) == 1  # 超長的那個沒有送出
+
+
+def test_malformed_reply_is_reported_with_too_large_hint():
+    from paulshaclaw.thala.consumer import MemoryCursorStore
+    from paulshaclaw.thala.poller import ThalaJobsPoller, view_for_error
+
+    assert "回覆過大" in view_for_error(Malformed()).reason
+    with FakeMonitorServer() as server:
+        server.overrides["status"] = lambda query: {"error": "malformed"}
+        view = ThalaJobsPoller(ThalaMonitorClient(server.path, timeout=2), store=MemoryCursorStore()).poll_once()
+    assert view.state == "degraded" and "回覆過大" in view.reason

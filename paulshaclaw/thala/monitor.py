@@ -32,6 +32,9 @@ PROTOCOL = 3
 SUPPORTED_PROTOCOLS: tuple[int, ...] = (3,)
 #: 單行 JSON 上限（client.rs／server.rs 的 MAX_JSON_LINE）。
 MAX_JSON_LINE = 4 * 1024 * 1024
+#: 回覆單行（含換行）超過上限。server.rs 的 write_reply 對 ``len + 1 > MAX_JSON_LINE``
+#: 的回覆會改送 Malformed 並關閉連線，所以合法回覆含換行最多正好 MAX_JSON_LINE 位元組。
+REPLY_TOO_LARGE = "thala monitor 回覆過大（超過 4 MiB 單行上限）"
 #: 單一請求逾時秒數（client.rs 的 CLIENT_REQUEST_TIMEOUT）。
 DEFAULT_TIMEOUT_SECONDS = 5.0
 
@@ -601,10 +604,11 @@ class MonitorSession:
                 line = bytes(self._buffer[: newline + 1])
                 del self._buffer[: newline + 1]
                 if len(line) > MAX_JSON_LINE:
-                    raise ThalaUnavailable("thala monitor 回覆超過 4 MiB")
+                    raise ThalaUnavailable(REPLY_TOO_LARGE)
                 return line
-            if len(self._buffer) > MAX_JSON_LINE:
-                raise ThalaUnavailable("thala monitor 回覆超過 4 MiB")
+            if len(self._buffer) >= MAX_JSON_LINE:
+                # 已收滿上限仍無換行：含換行必定超過上限，不必等到逾時。
+                raise ThalaUnavailable(REPLY_TOO_LARGE)
             self._sock.settimeout(self._remaining(deadline))
             chunk = self._sock.recv(65536)
             if not chunk:
