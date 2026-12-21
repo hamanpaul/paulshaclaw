@@ -45,8 +45,56 @@ sys.meta_path.insert(0, _LegacyBlocker())
 '''
 
 
-@pytest.fixture()
-def blocked_python(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+#: 只從父環境帶這幾個與路徑無關的變數；其餘（所有 PSC_*、XDG_*、HOME、VIRTUAL_ENV、
+#: TMUX…）一律不繼承，再把 paulshaclaw 會讀的路徑類變數全部指向暫存目錄。
+_ENV_PASSTHROUGH = ("LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ")
+#: paulshaclaw（config/paths.py 與各模組）讀取的路徑類變數 → 暫存目錄下的名稱。
+_PATH_ENV = {
+    "PSC_HOME_ROOT": "home",
+    "PSC_AGENTS_ROOT": "agents",
+    "PSC_CONFIG_ROOT": "config",
+    "PSC_STATE_ROOT": "state",
+    "PSC_RUN_ROOT": "run",
+    "PSC_LOG_ROOT": "log",
+    "PSC_CONTROL_ROOT": "control",
+    "PSC_SPECS_ROOT": "specs",
+    "PSC_MEMORY_ROOT": "memory",
+    "PSC_NOTES_ROOT": "notes",
+    "PSC_COORDINATOR_ROOT": "coordinator",
+    "PSC_WORKTREE_ROOT": "worktrees",
+    "PSC_MAX_ROOT": "max",
+    "PSC_CLAUDE_ROOT": "claude",
+    "PSC_CODEX_ROOT": "codex",
+    "PSC_EXTRA_CORPUS_ROOT": "extra-corpus",
+    "PSC_START_LOCK": "start.lock",
+    "PSC_THALA_CURSOR_PATH": "thala-cursor.json",
+    "PSC_TELEGRAM_BINDINGS_PATH": "telegram-bindings.json",
+    "PSC_MESSAGE_PANE_MAP_PATH": "message-pane-map.json",
+}
+
+
+def _isolated_env(tmp_path: Path, log: Path) -> dict[str, str]:
+    """以白名單組子程序環境：任何父 shell 的 PSC_*／XDG_*／HOME 都不會帶進來。"""
+    sandbox = tmp_path / "sandbox"
+    home = sandbox / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = {key: os.environ[key] for key in _ENV_PASSTHROUGH if key in os.environ}
+    env.update({name: str(sandbox / leaf) for name, leaf in _PATH_ENV.items()})
+    env.update(
+        {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(home),
+            "USER": "x4",
+            "LOGNAME": "x4",
+            "PSC_OPERATOR_INSTANCE": f"x4test{os.getpid()}",
+            "LEGACY_IMPORT_LOG": str(log),
+            "PYTHONPATH": str(REPO_ROOT),
+        }
+    )
+    return env
+
+
+def _make_blocked_python(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     blocker_dir = tmp_path / "blocker"
     blocker_dir.mkdir()
     (blocker_dir / "sitecustomize.py").write_text(_BLOCKER, encoding="utf-8")
@@ -60,21 +108,12 @@ def blocked_python(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     )
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
     log = tmp_path / "legacy-imports.log"
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"PSC_THALA_CONSUMER_SOCKET", "THALA_HOST_ROOT", "TMUX", "TMUX_PANE", "PSC_PYTHON", "VIRTUAL_ENV"}
-    }
-    env.update(
-        {
-            "LEGACY_IMPORT_LOG": str(log),
-            "PYTHONPATH": str(REPO_ROOT),
-            "PSC_AGENTS_ROOT": str(tmp_path / "agents"),
-            "PSC_CONFIG_ROOT": str(tmp_path / "config"),
-            "PSC_THALA_CURSOR_PATH": str(tmp_path / "cursor.json"),
-        }
-    )
-    return wrapper, log, env
+    return wrapper, log, _isolated_env(tmp_path, log)
+
+
+@pytest.fixture()
+def blocked_python(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    return _make_blocked_python(tmp_path)
 
 
 def _run(argv: list[str], env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -149,9 +188,9 @@ def test_core_daemon_entrypoint_runs_without_legacy_package(blocked_python, tmp_
     payload = json.loads(completed.stdout)
     assert payload["kind"] == kind
     assert _attempts(log) == []
-    # 停用入口與狀態查詢都不得留下任何舊編排請求檔。
-    agents = tmp_path / "agents"
-    assert not agents.exists() or not any(path.is_file() for path in agents.rglob("*"))
+    # 停用入口與狀態查詢都不得留下任何檔案（舊編排請求檔、cursor…）。
+    sandbox = tmp_path / "sandbox"
+    assert [path for path in sandbox.rglob("*") if path.is_file()] == []
 
 
 def test_core_daemon_manager_status_reports_degraded_when_socket_missing(blocked_python, tmp_path):
@@ -327,17 +366,16 @@ def _write_exe(path: Path, body: str) -> Path:
     return path
 
 
-@pytest.fixture()
-def stub_host(blocked_python, tmp_path):
+def _make_stub_host(blocked, tmp_path: Path):
     """假 tmux／systemctl／pipx／cortex／sleep 放在 PATH 最前面；HOME、lock、cursor 都在暫存目錄。
 
     takeover 會 `systemctl --user stop <operator>-cost.service`：一定要打到假的，且
     instance 名是隨機的測試名，就算漏網也不會碰到主機上真的單元。
     """
-    python, log, env = blocked_python
+    python, log, env = blocked
     fakebin = tmp_path / "fakebin"
     calls = tmp_path / "calls.log"
-    for name in ("systemctl", "pipx", "cortex", "hippo-never"):
+    for name in ("systemctl", "pipx", "cortex"):
         _write_exe(fakebin / name, f"#!/usr/bin/env bash\nprintf '{name} %s\\n' \"$*\" >> \"$CALL_LOG\"\nexit 0\n")
     _write_exe(
         fakebin / "tmux",
@@ -347,29 +385,25 @@ def stub_host(blocked_python, tmp_path):
         "exit 0\n",
     )
     _write_exe(fakebin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
-    home = tmp_path / "home"
-    home.mkdir()
     harness_dir = tmp_path / "harness"
     harness_dir.mkdir()
     (harness_dir / "x4_supervisor.py").write_text(_SUPERVISOR_HARNESS, encoding="utf-8")
     (harness_dir / "x4_cockpit.py").write_text(_COCKPIT_HARNESS, encoding="utf-8")
-    env = {
-        key: value
-        for key, value in env.items()
-        if not key.startswith(("PSC_TELEGRAM", "PSC_STAGE1", "XDG_RUNTIME_DIR"))
-    }
+    env = dict(env)
     env.update(
         {
             "PATH": f"{fakebin}:/usr/bin:/bin",
-            "HOME": str(home),
             "CALL_LOG": str(calls),
-            "PSC_START_LOCK": str(tmp_path / "start.lock"),
-            "PSC_OPERATOR_INSTANCE": f"x4test{os.getpid()}",
             "PSC_DREAM_DISABLED": "1",
             "TMUX_PANE": "%0",
         }
     )
     return python, log, env, fakebin, calls, harness_dir
+
+
+@pytest.fixture()
+def stub_host(blocked_python, tmp_path):
+    return _make_stub_host(blocked_python, tmp_path)
 
 
 def _calls(calls: Path) -> list[str]:
@@ -607,3 +641,44 @@ def test_no_runtime_module_imports_legacy_package():
         if LEGACY_PACKAGE in path.read_text(encoding="utf-8"):
             offenders.append(str(path.relative_to(REPO_ROOT)))
     assert offenders == []
+
+
+
+# -- 環境隔離（收尾 minor #5）：父 shell 帶任何真實路徑都不會被碰到 ------------------------
+
+
+def test_harnesses_never_touch_paths_from_the_parent_environment(tmp_path, monkeypatch):
+    sentinel = tmp_path / "parent-real-paths"
+    for name in [*(_PATH_ENV), "HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]:
+        target = sentinel / name.lower()
+        target.mkdir(parents=True, exist_ok=True)
+        if name.endswith(("_LOCK", "_PATH")):
+            target = target / "file"
+        monkeypatch.setenv(name, str(target))
+    monkeypatch.setenv("PSC_THALA_CONSUMER_SOCKET", str(sentinel / "psc_thala_consumer_socket.sock"))
+    monkeypatch.setenv("TMUX", "/tmp/parent-tmux,1,0")
+    before = sorted(str(path) for path in sentinel.rglob("*"))
+
+    work = tmp_path / "work"
+    work.mkdir()
+    blocked = _make_blocked_python(work)
+    stub = _make_stub_host(blocked, work)
+    python, log, env, _fakebin, calls, harness = stub
+    assert all(not key.startswith("XDG_") for key in env)
+    assert all(str(sentinel) not in value for value in env.values())
+
+    with _cockpit_server() as server:
+        runs = [
+            _run([str(python), "-m", "paulshaclaw.core.daemon", "--config", str(_core_config(work)), "--command", "/manager status"], env, work),
+            _run([str(python), str(harness / "x4_supervisor.py"), "launcher-up"], env, work),
+            _run([str(python), str(harness / "x4_cockpit.py"), "--cockpit-pane", "%0"], {**env, "PSC_THALA_CONSUMER_SOCKET": server.path}, work),
+        ]
+        completed, _py_calls, _env = _run_start_sh(REPO_ROOT / "scripts" / "start.sh", stub, work, socket=server.path)
+        runs.append(completed)
+    for run in runs:
+        assert run.returncode == 0, run.stderr
+    assert _attempts(log) == []
+    after = sorted(str(path) for path in sentinel.rglob("*"))
+    assert after == before, "父環境指向的真實路徑出現新檔案"
+    # 檔案只會落在暫存 sandbox 裡（cursor、start lock 等）。
+    assert (work / "sandbox" / "thala-cursor.json").exists()

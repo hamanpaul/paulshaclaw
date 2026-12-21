@@ -11,6 +11,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -146,6 +147,7 @@ def query_jobs_view(
     queue: tuple[DecisionItem, ...] | None = None
     details: dict[JobRef, JobDetail] = {}
     warnings: list[str] = []
+    budget_note = "" if deadline_seconds is None else f"（整體期限 {deadline_seconds:g} 秒）"
     try:
         with client.session(deadline_seconds=deadline_seconds) as session:
             snapshot = session.status()
@@ -158,10 +160,13 @@ def query_jobs_view(
             try:
                 inspect_jobs(session, snapshot, details, max_inspects, near_deadline)
             except ThalaUnavailable:
-                warnings.append("補查 job 細節時逾時，只顯示部分結果")
+                warnings.append(f"補查 job 細節時逾時{budget_note}，只顯示部分結果")
     except Exception as exc:  # noqa: BLE001
         if snapshot is None or queue is None:
-            return view_for_error(exc)
+            view = view_for_error(exc)
+            if budget_note and view.state != STATE_NOT_CONFIGURED:
+                view = replace(view, reason=f"{view.reason}{budget_note}")
+            return view
     wanted = {
         ref
         for claim in snapshot.claims
@@ -170,7 +175,8 @@ def query_jobs_view(
     }
     missing = len(wanted - set(details))
     if missing and not warnings:
-        warnings.append(f"{missing} 個 job 沒有細節（查無、期限或上限），顯示 --")
+        limit_note = "" if deadline_seconds is None else f"；整體期限 {deadline_seconds:g} 秒"
+        warnings.append(f"{missing} 個 job 沒有細節（查無、期限或上限{limit_note}），顯示 --")
     return build_jobs_view(snapshot, queue, details, now=now, warnings=tuple(warnings))
 
 
@@ -230,6 +236,9 @@ class ThalaJobsPoller:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._on_update: Callable[[JobsView], None] | None = None
+        #: start／stop／執行緒收尾之間的狀態轉換鎖；_pending_start 是停止中收到的重新啟動要求。
+        self._control = threading.Lock()
+        self._pending_start: tuple[Callable[[JobsView], None] | None] | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "ThalaJobsPoller":
@@ -242,55 +251,79 @@ class ThalaJobsPoller:
             return self._latest
 
     def start(self, on_update: Callable[[JobsView], None] | None = None) -> bool:
-        """啟動背景執行緒；回傳是否有 poller 在跑。
+        """啟動背景輪詢；回傳是否已有 poller 在輪詢。
 
         - 未設定 socket：不起執行緒，維持「未設定」。
-        - 已有執行緒在跑：不起第二個。
-        - 上一個執行緒已 stop 但還沒結束（卡在一次查詢的逾時內）：拒絕，避免兩個
-          poller 並存；等它結束後再呼叫即可。
+        - 已在輪詢：不起第二個。
+        - 上一個執行緒已 stop 但還沒結束（卡在一次查詢的逾時內）：記下「待啟動」並回
+          False；舊執行緒離開查詢後由它自己接手繼續輪詢，所以任何時候都只有一條執行緒在輪詢。
         """
         if not self.client.configured:
             return False
-        thread = self._thread
-        if thread is not None:
-            if thread.is_alive():
-                return not self._stop.is_set()
-            self._thread = None
-        self._on_update = on_update
-        self._stop.clear()
-        thread = self._thread_factory(target=self._run, name="thala-jobs-poller", daemon=True)
-        self._thread = thread
-        thread.start()
-        return True
+        with self._control:
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                if not self._stop.is_set():
+                    return True
+                self._pending_start = (on_update,)
+                return False
+            self._pending_start = None
+            self._on_update = on_update
+            self._stop.clear()
+            thread = self._thread_factory(target=self._run, name="thala-jobs-poller", daemon=True)
+            self._thread = thread
+            thread.start()
+            return True
 
     def stop(self, timeout: float = 0.2) -> bool:
         """要求停止並最多等 ``timeout`` 秒（UI 執行緒呼叫時不長時間 join）；回傳執行緒是否已結束。
 
-        停止後不再呼叫 on_update。執行緒還卡在查詢時保留 ``_thread``，它會在該次查詢
-        逾時或回覆後自行結束；確認結束前 ``start()`` 不會再起第二個。
+        停止後不再呼叫 on_update，並取消尚未生效的待啟動。執行緒還卡在查詢時保留
+        ``_thread``，它會在該次查詢逾時或回覆後自行結束。
         """
-        self._stop.set()
-        self._on_update = None
-        thread = self._thread
+        with self._control:
+            self._stop.set()
+            self._pending_start = None
+            self._on_update = None
+            thread = self._thread
         if thread is None:
             return True
         if thread is not threading.current_thread():
             thread.join(max(timeout, 0.0))
         if thread.is_alive():
             return False
-        self._thread = None
+        with self._control:
+            if self._thread is thread:
+                self._thread = None
         return True
 
     @property
     def running(self) -> bool:
+        """是否有執行緒正在輪詢（停止中、尚未結束的不算）。"""
         thread = self._thread
-        return thread is not None and thread.is_alive()
+        return thread is not None and thread.is_alive() and not self._stop.is_set()
+
+    @property
+    def pending_start(self) -> bool:
+        return self._pending_start is not None
 
     def _run(self) -> None:
-        while not self._stop.is_set():
-            self.poll_once()
-            if self._stop.wait(self.interval):
-                break
+        while True:
+            while not self._stop.is_set():
+                self.poll_once()
+                if self._stop.wait(self.interval):
+                    break
+            with self._control:
+                pending = self._pending_start
+                if pending is not None:
+                    # 停止期間有人要求重新啟動：同一條執行緒直接接手，不另起第二個。
+                    self._pending_start = None
+                    self._on_update = pending[0]
+                    self._stop.clear()
+                    continue
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                return
 
     # -- 輪詢 ----------------------------------------------------------------
 

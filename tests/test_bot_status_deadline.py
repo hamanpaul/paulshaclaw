@@ -83,3 +83,45 @@ def test_query_without_deadline_keeps_previous_behaviour():
         view = query_jobs_view(ThalaMonitorClient(server.path, timeout=2), max_inspects=10)
     assert view.warnings == ()
     assert all(job.stage == "build" for claim in view.claims for job in claim.jobs)
+
+
+# -- 期限可設定（收尾 minor #3） ------------------------------------------------------
+
+import pytest  # noqa: E402
+
+from paulshaclaw.core.daemon import STATUS_DEADLINE_ENV, status_deadline_seconds  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, 3.0), ("", 3.0), ("1.5", 1.5), ("10", 10.0), ("0", 3.0), ("-2", 3.0), ("abc", 3.0), ("nan", 3.0), ("999", 30.0)],
+)
+def test_status_deadline_is_configurable_with_safe_default(raw, expected):
+    env = {} if raw is None else {STATUS_DEADLINE_ENV: raw}
+    assert status_deadline_seconds(env) == expected
+
+
+def test_degraded_message_shows_the_configured_deadline(monkeypatch):
+    monkeypatch.setenv(STATUS_DEADLINE_ENV, "1.5")
+    with FakeMonitorServer(_many_jobs_state()) as server:
+        release = threading.Event()
+        server.overrides["status"] = lambda query: (release.wait(10), "eof")[1]
+        started = time.monotonic()
+        try:
+            result = _router(server).handle_message(user_id=1, text="/manager status")
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+    assert elapsed < 1.5 + 0.8, elapsed
+    assert "（整體期限 1.5 秒）" in result["message"]
+
+
+def test_partial_result_message_shows_the_default_deadline():
+    with FakeMonitorServer(_many_jobs_state()) as server:
+        release = threading.Event()
+        server.overrides["inspect"] = lambda query: (release.wait(10), "eof")[1]
+        try:
+            result = _router(server).handle_message(user_id=1, text="/manager status")
+        finally:
+            release.set()
+    assert "補查 job 細節時逾時（整體期限 3 秒）" in result["message"]

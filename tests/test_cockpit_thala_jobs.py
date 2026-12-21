@@ -425,7 +425,7 @@ class CockpitNonBlockingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shutdown_does_not_block_ui_and_thread_really_ends(self):
         """關閉時背景執行緒正卡在查詢：unmount 不長時間 join，執行緒在查詢結束後確實結束，
-        期間不會再起第二個 poller，也不會再回呼 UI。"""
+        也不會再回呼 UI 或發布該輪結果。"""
         with FakeMonitorServer() as server:
             entered = threading.Event()
             release = threading.Event()
@@ -448,9 +448,7 @@ class CockpitNonBlockingTests(unittest.IsolatedAsyncioTestCase):
             assert poller.stop() is False
             assert time.monotonic() - started < 0.5
             assert poller._thread is thread and thread.is_alive()
-            assert poller.start() is False  # 舊的還沒結束：不起第二個
-            names = [t for t in threading.enumerate() if t.name == "thala-jobs-poller"]
-            assert names == [thread]
+            assert not poller.running
             published_before = poller.latest()
             release.set()
             thread.join(5)
@@ -789,3 +787,79 @@ class TreeHorizontalOverflowTests(unittest.IsolatedAsyncioTestCase):
                         child.expand()
                 await pilot.pause()
                 assert panel.virtual_size.width <= panel.size.width, (width, panel.virtual_size, panel.size)
+
+
+# -- 停止中再啟動：記成待啟動，由同一條執行緒接手（收尾 minor #4） ------------------------
+
+
+def _poller_threads():
+    return [t for t in threading.enumerate() if t.name == "thala-jobs-poller" and t.is_alive()]
+
+
+def test_start_while_old_thread_is_stopping_resumes_on_the_same_thread():
+    with FakeMonitorServer(FakeMonitorState(claims=[claim_status("claim-a")])) as server:
+        entered = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def first_call_stuck(query):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                entered.set()
+                release.wait(10)
+                return "eof"
+            return {"runtime_status": runtime_view()}
+
+        server.overrides["runtime_status"] = first_call_stuck
+        poller = _poller(server, timeout=8, interval=60)
+        before = set(_poller_threads())
+        assert poller.start() is True
+        assert entered.wait(3)
+        thread = poller._thread
+        assert poller.stop() is False and not poller.running
+
+        updates: list = []
+        assert poller.start(on_update=updates.append) is False  # 舊的還沒結束：記成待啟動
+        assert poller.pending_start
+        assert set(_poller_threads()) - before == {thread}  # 沒有起第二條
+
+        release.set()
+        deadline = time.monotonic() + 5
+        while not updates and time.monotonic() < deadline:
+            time.sleep(0.02)
+        try:
+            assert updates and updates[-1].state == STATE_OK  # 待啟動自動生效、恢復輪詢
+            assert poller.running and poller._thread is thread  # 同一條執行緒接手
+            assert not poller.pending_start
+            assert set(_poller_threads()) - before == {thread}
+            assert poller.start() is True  # 已在輪詢：不起第二條
+            assert set(_poller_threads()) - before == {thread}
+        finally:
+            poller.stop(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_stop_cancels_a_pending_start():
+    with FakeMonitorServer() as server:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def stuck(query):
+            entered.set()
+            release.wait(10)
+            return "eof"
+
+        server.overrides["runtime_status"] = stuck
+        poller = _poller(server, timeout=8, interval=60)
+        poller.start()
+        assert entered.wait(3)
+        thread = poller._thread
+        poller.stop()
+        assert poller.start() is False and poller.pending_start
+        poller.stop()  # 再次停止：取消待啟動
+        assert not poller.pending_start
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive() and not poller.running
+        assert poller.start() is True  # 舊的結束後可以正常再啟動
+        poller.stop(timeout=5)

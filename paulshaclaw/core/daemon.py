@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Mapping
 
 from paulshaclaw.core.config import AppConfig, load_config
 from paulshaclaw.core.command_dispatcher import CommandDispatcher
@@ -38,6 +39,25 @@ MANAGER_TICK_DISABLED_MESSAGE = (
 )
 
 
+#: bot `/manager status` 的整體期限（秒）；listener 迴圈同步處理指令，期限保護 Telegram 輪詢。
+STATUS_DEADLINE_ENV = "PSC_THALA_STATUS_DEADLINE_SECONDS"
+DEFAULT_STATUS_DEADLINE_SECONDS = 3.0
+MAX_STATUS_DEADLINE_SECONDS = 30.0
+
+
+def status_deadline_seconds(env: Mapping[str, str] | None = None) -> float:
+    """讀 ``PSC_THALA_STATUS_DEADLINE_SECONDS``；沒設、不是正數或無法解析時用預設 3 秒，上限 30 秒。"""
+    source = os.environ if env is None else env
+    raw = (source.get(STATUS_DEADLINE_ENV) or "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_STATUS_DEADLINE_SECONDS
+    except ValueError:
+        return DEFAULT_STATUS_DEADLINE_SECONDS
+    if not value > 0:  # 也擋掉 nan
+        return DEFAULT_STATUS_DEADLINE_SECONDS
+    return min(value, MAX_STATUS_DEADLINE_SECONDS)
+
+
 def disabled_entrypoint(entrypoint: str, text: str, **extra: object) -> dict[str, object]:
     """停用入口的統一回覆（Telegram 與 CLI 都直接顯示 text）。"""
     payload: dict[str, object] = {
@@ -51,9 +71,10 @@ def disabled_entrypoint(entrypoint: str, text: str, **extra: object) -> dict[str
 
 
 class PaulShiaBroDaemon:
-    #: bot 狀態查詢在 listener 的輪詢迴圈裡同步執行：整體期限 3 秒（含連線與所有請求），
-    #: 最多補查 5 個 job 的 inspect（stage／persona／agent_model），逾時回部分結果或降級訊息。
-    STATUS_DEADLINE_SECONDS = 3.0
+    #: bot 狀態查詢在 listener 的輪詢迴圈裡同步執行：整體期限預設 3 秒（含連線與所有請求，
+    #: 可用 PSC_THALA_STATUS_DEADLINE_SECONDS 調整），最多補查 5 個 job 的 inspect
+    #: （stage／persona／agent_model），逾時回部分結果或降級訊息並註明實際期限。
+    STATUS_DEADLINE_SECONDS = DEFAULT_STATUS_DEADLINE_SECONDS
     STATUS_MAX_INSPECTS = 5
 
     def __init__(
@@ -423,7 +444,7 @@ class PaulShiaBroDaemon:
             view = query_jobs_view(
                 self.thala_client,
                 max_inspects=self.STATUS_MAX_INSPECTS,
-                deadline_seconds=self.STATUS_DEADLINE_SECONDS,
+                deadline_seconds=status_deadline_seconds(),
             )
             return {
                 "ok": True,
