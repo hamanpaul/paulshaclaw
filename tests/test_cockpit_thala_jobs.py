@@ -662,3 +662,32 @@ def test_failed_save_replays_next_round_without_breaking():
         second = poller.poll_once()  # 沒有保存成功的 cursor → 再重查一次 authority，照樣顯示
     assert first.state == second.state == STATE_OK
     assert second.sync_note == "resync:no_cursor"
+
+
+# -- 結案只看 authority（審查 minor #10：移除未使用的 closed_hints） ---------------------
+
+
+def test_claim_closed_event_only_invalidates_and_never_marks_closed():
+    from paulshaclaw.thala.monitor import Notification
+    from paulshaclaw.thala.poller import ClaimEventTracker
+
+    tracker = ClaimEventTracker()
+    event = Notification(7, "evt-7", "claim-a", "claim_closed", 7, None, None)
+    tracker.apply_event(event)
+    tracker.apply_event(event)  # 重播：冪等
+    assert tracker.take() == ({"claim-a"}, False)
+    assert not hasattr(tracker, "closed_hints")
+
+
+def test_view_ignores_claim_closed_event_until_status_has_closure():
+    state = FakeMonitorState(claims=[claim_status("claim-a", running_jobs=[{"job": "job-1", "attempt": 1}])])
+    with FakeMonitorServer(state) as server:
+        poller = _poller(server)
+        poller.poll_once()
+        state.add_notification("claim_closed", "claim-a")
+        lagging = poller.poll_once()  # 事件到了，但 status 還沒有 closure
+        assert not lagging.claims[0].closed
+        state.claims[0]["closure"] = {"reject": {"reason": "r", "decided_by": "cancel-1"}}
+        state.claims[0]["running_jobs"] = []
+        settled = poller.poll_once()
+    assert settled.claims[0].closed and settled.claims[0].closure_label == "已結案（cancel）"

@@ -175,11 +175,15 @@ def query_jobs_view(
 
 
 class ClaimEventTracker:
-    """consumer handler：事件只當提示，標記哪些 claim 需要重新查詢（冪等）。"""
+    """consumer handler：事件只當提示，標記哪些 claim 需要重新查詢（冪等）。
+
+    結案與否只看 status 的 ``closure``（thala docs/monitor-consumer.md：consumer 應以
+    closure 有無判斷是否結案），所以 ``claim_closed`` 事件和其他事件一樣只讓該 claim
+    的 job 細節快取失效，不另存「已結案」提示，避免出現與 authority 不一致的第二來源。
+    """
 
     def __init__(self) -> None:
         self.dirty_claims: set[str] = set()
-        self.closed_hints: dict[str, str] = {}
         self.full_refresh = False
 
     def apply_snapshot(self, status: StatusSnapshot, queue: tuple[DecisionItem, ...]) -> None:
@@ -189,8 +193,6 @@ class ClaimEventTracker:
     def apply_event(self, event: Notification) -> None:
         if event.claim:
             self.dirty_claims.add(event.claim)
-            if event.kind == "claim_closed":
-                self.closed_hints[event.claim] = event.event_id
         elif event.kind == "runtime_instance_changed":
             self.full_refresh = True
 
