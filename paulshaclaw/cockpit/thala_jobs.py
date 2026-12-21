@@ -240,6 +240,8 @@ def jobs_border(view: JobsView) -> tuple[str, str]:
         subtitle = "thala" if view.open_count_source == "thala" else "thala · 本頁計數"
         if view.thala_degraded:
             subtitle += " · thala degraded"
+        if view.warnings:
+            subtitle += f" · ⚠ {view.warnings[0]}"
         return f"JOBS · {' · '.join(parts)}", subtitle
     if view.state == STATE_PENDING:
         return "JOBS", "thala · 查詢中"

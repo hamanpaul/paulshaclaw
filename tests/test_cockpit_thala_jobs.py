@@ -563,3 +563,61 @@ def test_fit_trailer_never_exceeds_budget(width):
 
     parts = ("sample-repo", "feature/393-thala-jobs-claim-centric-panel", "owner/sample-repo#393")
     assert _display_width(_fit_trailer(parts, width)) <= max(width, 0)
+
+
+# -- cursor 存不了不擋顯示（審查 minor #4） ------------------------------------------
+
+
+class _FailingStore(MemoryCursorStore):
+    def __init__(self, *, fail_load=False, fail_save=False, fail_clear=False):
+        super().__init__()
+        self.fail_load, self.fail_save, self.fail_clear = fail_load, fail_save, fail_clear
+
+    def load(self):
+        if self.fail_load:
+            raise PermissionError("read-only state dir")
+        return super().load()
+
+    def save(self, state):
+        if self.fail_save:
+            raise OSError(28, "No space left on device")
+        super().save(state)
+
+    def clear(self):
+        if self.fail_clear:
+            raise PermissionError("read-only state dir")
+        super().clear()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"fail_save": True}, "cursor 無法保存（OSError）"),
+        ({"fail_load": True}, "cursor 無法讀取（PermissionError）"),
+        ({"fail_clear": True}, "cursor 無法清除（PermissionError）"),
+    ],
+)
+def test_cursor_store_failure_only_warns_and_keeps_jobs_visible(kwargs, expected):
+    state = FakeMonitorState(claims=[claim_status("claim-a")], runtime=runtime_view(open_claims=1))
+    state.add_notification()
+    with FakeMonitorServer(state) as server:
+        view = _poller(server, store=_FailingStore(**kwargs)).poll_once()
+    assert view.state == STATE_OK
+    assert [claim.claim for claim in view.claims] == ["claim-a"]
+    assert expected in view.warnings
+    title, subtitle = jobs_border(view)
+    assert title == "JOBS · 1 open" and f"⚠ {expected}" in subtitle
+    from paulshaclaw.thala.view import format_status_text
+
+    assert f"⚠ {expected}" in format_status_text(view)
+
+
+def test_failed_save_replays_next_round_without_breaking():
+    state = FakeMonitorState(claims=[claim_status("claim-a")])
+    store = _FailingStore(fail_save=True)
+    with FakeMonitorServer(state) as server:
+        poller = _poller(server, store=store)
+        first = poller.poll_once()
+        second = poller.poll_once()  # 沒有保存成功的 cursor → 再重查一次 authority，照樣顯示
+    assert first.state == second.state == STATE_OK
+    assert second.sync_note == "resync:no_cursor"

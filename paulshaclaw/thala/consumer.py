@@ -17,9 +17,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -31,6 +32,8 @@ from paulshaclaw.thala.monitor import (
     RuntimeIdentity,
     StatusSnapshot,
 )
+
+logger = logging.getLogger(__name__)
 
 #: 每頁事件數（server 上限 1000，且整行受 4 MiB 限制）。
 DEFAULT_PAGE_LIMIT = 200
@@ -146,6 +149,12 @@ class SyncResult:
     identity: RuntimeIdentity
     snapshot: StatusSnapshot | None = None
     queue: tuple[DecisionItem, ...] | None = None
+    #: cursor 讀寫失敗之類不影響顯示的警告（不阻擋這一輪的結果）。
+    warnings: tuple[str, ...] = ()
+
+
+#: cursor 檔讀寫失敗只降級成警告：最壞情況是下一輪重播（handler 冪等）或重查 authority。
+_STORE_ERRORS = (OSError, ValueError)
 
 
 def invalid_cursor_reason(saved: CursorState | None, identity: RuntimeIdentity) -> str | None:
@@ -172,18 +181,52 @@ class ThalaConsumer:
         self.handler = handler
         self.page_limit = max(1, min(int(page_limit), 1000))
         self.max_pages = max(1, int(max_pages))
+        self._warnings: list[str] = []
 
     def sync(self, session: MonitorSession) -> SyncResult:
+        self._warnings = []
         identity = session.runtime_status().identity
-        saved = self.store.load()
+        saved = self._load()
         reason = invalid_cursor_reason(saved, identity)
         if reason is None and saved is not None:
             try:
                 cursor, count = self._replay(session, saved.cursor, identity)
             except CursorExpired as expired:
-                return self._resync(session, identity, "cursor_expired", oldest=expired.oldest)
-            return SyncResult(mode="replay", reason="ok", cursor=cursor, events=count, identity=identity)
-        return self._resync(session, identity, reason or "no_cursor")
+                result = self._resync(session, identity, "cursor_expired", oldest=expired.oldest)
+            else:
+                result = SyncResult(mode="replay", reason="ok", cursor=cursor, events=count, identity=identity)
+        else:
+            result = self._resync(session, identity, reason or "no_cursor")
+        return replace(result, warnings=tuple(dict.fromkeys(self._warnings)))
+
+    # -- cursor 檔：失敗只記警告 -----------------------------------------------
+
+    def _store_warning(self, action: str, exc: BaseException) -> None:
+        message = f"cursor 無法{action}（{exc.__class__.__name__}）"
+        logger.warning("thala consumer %s：%s", message, exc)
+        self._warnings.append(message)
+
+    def _load(self) -> CursorState | None:
+        try:
+            return self.store.load()
+        except _STORE_ERRORS as exc:
+            # 讀不到就當沒有 cursor：保守地重查 authority。
+            self._store_warning("讀取", exc)
+            return None
+
+    def _save(self, state: CursorState) -> None:
+        try:
+            self.store.save(state)
+        except _STORE_ERRORS as exc:
+            # 沒存到：下一輪從舊 cursor 重播（冪等）或依身分重查，不影響這一輪顯示。
+            self._store_warning("保存", exc)
+
+    def _clear(self) -> None:
+        try:
+            self.store.clear()
+        except _STORE_ERRORS as exc:
+            # 舊 cursor 仍帶舊身分；下一輪比對身分不符會再重查，不會拿它查新 DB。
+            self._store_warning("清除", exc)
 
     # -- 內部 -----------------------------------------------------------------
 
@@ -196,12 +239,12 @@ class ThalaConsumer:
         oldest: int | None = None,
     ) -> SyncResult:
         # 先丟棄舊 cursor：之後無論哪一步失敗，下次都不會再拿它去查（新 DB）。
-        self.store.clear()
+        self._clear()
         start = self._resume_point(session, oldest)
         snapshot = session.status()
         queue = session.decision_queue()
         self.handler.apply_snapshot(snapshot, queue)
-        self.store.save(CursorState(start, identity.db_identity, identity.runtime_instance_id))
+        self._save(CursorState(start, identity.db_identity, identity.runtime_instance_id))
         if not identity.complete:
             # 身分缺失：下一輪無法確認是同一個 DB，必定再重查 authority；事件只是提示，
             # 不在每輪重播整段保留期的事件。
@@ -219,7 +262,7 @@ class ThalaConsumer:
         except CursorExpired as expired:
             # 重查與重播之間 retention 剛好清掉：authority 已到手，從新的 oldest 接續。
             start = max(expired.oldest - 1, 0)
-            self.store.save(CursorState(start, identity.db_identity, identity.runtime_instance_id))
+            self._save(CursorState(start, identity.db_identity, identity.runtime_instance_id))
             cursor, count = start, 0
         return SyncResult(
             mode="resync",
@@ -255,7 +298,7 @@ class ThalaConsumer:
                 count += 1
             cursor = max(page.next, cursor)
             # 一頁處理完才保存；在這之前當掉會重播同一頁（handler 冪等）。
-            self.store.save(CursorState(cursor, identity.db_identity, identity.runtime_instance_id))
+            self._save(CursorState(cursor, identity.db_identity, identity.runtime_instance_id))
             if len(page.events) < self.page_limit:
                 break
         return cursor, count

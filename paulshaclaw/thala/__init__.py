@@ -10,3 +10,9 @@ paulshaclaw 只經 Thala 的唯讀 consumer 入口（unix socket，monitor 協�
 - ``view``：以 claim 為中心的顯示模型（cockpit JOBS 與 bot 狀態查詢共用）。
 - ``poller``：背景輪詢，不阻塞 UI；Thala 不可用時回報 degraded。
 """
+
+import logging as _logging
+
+# 警告走 logging（呼叫端可自行接 handler）；預設不讓 lastResort 印到 stderr，
+# 以免在 cockpit 的 Textual 全螢幕畫面上印出雜訊。
+_logging.getLogger(__name__).addHandler(_logging.NullHandler())

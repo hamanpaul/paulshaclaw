@@ -112,6 +112,8 @@ class JobsView:
     sync_note: str = ""
     supported_protocol: int | None = None
     thala_degraded: bool = False
+    #: 不阻擋顯示的警告（例如 cursor 無法保存、只拿到部分 job 細節）。
+    warnings: tuple[str, ...] = ()
     extra: Mapping[str, object] = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -250,6 +252,7 @@ def build_jobs_view(
     *,
     now: float | None = None,
     sync_note: str = "",
+    warnings: tuple[str, ...] = (),
 ) -> JobsView:
     current = time.time() if now is None else now
     details = details or {}
@@ -276,6 +279,7 @@ def build_jobs_view(
         fetched_unix=current,
         sync_note=sync_note,
         thala_degraded=snapshot.degraded,
+        warnings=tuple(warnings),
     )
 
 
@@ -315,6 +319,8 @@ def format_status_text(view: JobsView, *, max_claims: int = 20) -> str:
     )
     if view.thala_degraded:
         lines.append("thala 回報 degraded")
+    for warning in view.warnings:
+        lines.append(f"⚠ {warning}")
     shown = 0
     for claim in view.claims:
         if claim.closed:

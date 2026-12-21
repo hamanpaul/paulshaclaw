@@ -256,7 +256,9 @@ class ThalaJobsPoller:
         self._invalidate(dirty, full)
         self._inspect_jobs(session, snapshot)
         note = f"{result.mode}:{result.reason}"
-        return build_jobs_view(snapshot, queue, dict(self._jobs), now=self._clock(), sync_note=note)
+        return build_jobs_view(
+            snapshot, queue, dict(self._jobs), now=self._clock(), sync_note=note, warnings=result.warnings
+        )
 
     def _invalidate(self, dirty: set[str], full: bool) -> None:
         if full:
