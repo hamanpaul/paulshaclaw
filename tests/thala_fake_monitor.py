@@ -284,12 +284,14 @@ class StaticJobsPoller:
     def latest(self):
         return self.view
 
-    def start(self, on_update=None) -> None:
+    def start(self, on_update=None) -> bool:
         self.started += 1
         self.on_update = on_update
+        return False
 
-    def stop(self, timeout: float = 1.0) -> None:
+    def stop(self, timeout: float = 0.2) -> bool:
         self.stopped += 1
+        return True
 
     def publish(self, view) -> None:
         self.view = view

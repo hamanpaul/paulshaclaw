@@ -377,12 +377,22 @@ except Exception:  # pragma: no cover
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class CockpitNonBlockingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cockpit_shows_pending_then_degraded_without_blocking_ui(self):
+    def _app(self, poller):
         from paulshaclaw.cockpit.actions import LayoutActionService
         from paulshaclaw.cockpit.app import CockpitApp
         from paulshaclaw.cockpit.models import PaneRecord
 
         pane = PaneRecord("%0", "main", "0", "cockpit", "python", 0, 0, 120, 40, True)
+        return CockpitApp.from_snapshot(
+            panes=(pane,),
+            cockpit_pane_id="%0",
+            cockpit_session_name="main",
+            jobs_by_pane={},
+            actions=LayoutActionService(),
+            jobs_poller=poller,
+        )
+
+    async def test_cockpit_shows_pending_then_degraded_without_blocking_ui(self):
         with FakeMonitorServer() as server:
             release = threading.Event()
 
@@ -392,14 +402,7 @@ class CockpitNonBlockingTests(unittest.IsolatedAsyncioTestCase):
 
             server.overrides["runtime_status"] = slow
             poller = _poller(server, timeout=3, interval=60)
-            app = CockpitApp.from_snapshot(
-                panes=(pane,),
-                cockpit_pane_id="%0",
-                cockpit_session_name="main",
-                jobs_by_pane={},
-                actions=LayoutActionService(),
-                jobs_poller=poller,
-            )
+            app = self._app(poller)
             async with app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause()
                 jobs = app.query_one("#global-jobs")
@@ -408,14 +411,52 @@ class CockpitNonBlockingTests(unittest.IsolatedAsyncioTestCase):
                 assert time.monotonic() - started < 0.2
                 assert "查詢中" in str(jobs.root.children[0].label)
                 release.set()
-                deadline = time.monotonic() + 5
-                while poller.latest().state == STATE_PENDING and time.monotonic() < deadline:
-                    await pilot.pause(0.05)
-                await pilot.pause(0.1)
+                deadline = time.monotonic() + 6
+                while str(jobs.border_subtitle) != "degraded" and time.monotonic() < deadline:
+                    await pilot.pause(0.1)
                 assert poller.latest().state == STATE_UNAVAILABLE
                 assert str(jobs.border_subtitle) == "degraded"
                 assert "degraded" in str(jobs.root.children[0].label)
-            assert poller._thread is None  # on_unmount 停掉背景執行緒
+            deadline = time.monotonic() + 3
+            while poller.running and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not poller.running
+            assert poller._thread is None or not poller._thread.is_alive()
+
+    async def test_shutdown_does_not_block_ui_and_thread_really_ends(self):
+        """關閉時背景執行緒正卡在查詢：unmount 不長時間 join，執行緒在查詢結束後確實結束，
+        期間不會再起第二個 poller，也不會再回呼 UI。"""
+        with FakeMonitorServer() as server:
+            entered = threading.Event()
+            release = threading.Event()
+
+            def stuck(query):
+                entered.set()
+                release.wait(10)
+                return "eof"
+
+            server.overrides["runtime_status"] = stuck
+            poller = _poller(server, timeout=8, interval=60)
+            app = self._app(poller)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                assert entered.wait(3), "背景執行緒應已卡在 runtime_status"
+                thread = poller._thread
+                assert thread is not None and thread.is_alive()
+            # 離開 run_test 會 unmount → stop()：此時執行緒仍卡著，stop 不得等滿逾時。
+            started = time.monotonic()
+            assert poller.stop() is False
+            assert time.monotonic() - started < 0.5
+            assert poller._thread is thread and thread.is_alive()
+            assert poller.start() is False  # 舊的還沒結束：不起第二個
+            names = [t for t in threading.enumerate() if t.name == "thala-jobs-poller"]
+            assert names == [thread]
+            published_before = poller.latest()
+            release.set()
+            thread.join(5)
+            assert not thread.is_alive()
+            assert poller.latest() is published_before  # 停止後的結果不發布
+            assert poller.stop() is True and poller._thread is None
 
 
 # -- 主列寬度不變式（審查 important #2）與節點 key ------------------------------------

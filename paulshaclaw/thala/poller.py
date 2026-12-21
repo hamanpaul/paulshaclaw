@@ -70,6 +70,10 @@ def default_cursor_path(env: Mapping[str, str] | None = None) -> Path:
     return paths.state_path("thala-consumer", "cockpit-cursor.json")
 
 
+class _Stopped(Exception):
+    """poller 收到 stop：放棄這一輪剩下的查詢，不發布結果。"""
+
+
 def view_for_error(exc: BaseException) -> JobsView:
     """把查詢失敗轉成面板可顯示的狀態（不含任何憑證或 payload）。"""
     if isinstance(exc, ThalaNotConfigured):
@@ -90,8 +94,12 @@ def inspect_jobs(
     snapshot: StatusSnapshot,
     cache: "OrderedDict[JobRef, JobDetail] | dict[JobRef, JobDetail]",
     max_inspects: int,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict[JobRef, str]:
-    """對未結案 claim 的執行中／等待啟動 job 補查 inspect；回傳 job → claim 對照。"""
+    """對未結案 claim 的執行中／等待啟動 job 補查 inspect；回傳 job → claim 對照。
+
+    ``should_stop`` 回 True 時停止補查（poller 關閉、或 bot 的整體期限快到）。
+    """
     budget = max_inspects
     claim_of: dict[JobRef, str] = {}
     for claim in snapshot.claims:
@@ -99,7 +107,7 @@ def inspect_jobs(
             continue
         for ref in (*claim.running_jobs, *claim.pending_launch):
             claim_of[ref] = claim.claim
-            if ref in cache or budget <= 0:
+            if ref in cache or budget <= 0 or should_stop():
                 continue
             budget -= 1
             try:
@@ -194,21 +202,50 @@ class ThalaJobsPoller:
         with self._lock:
             return self._latest
 
-    def start(self, on_update: Callable[[JobsView], None] | None = None) -> None:
-        """啟動背景執行緒（未設定 socket 時不起執行緒，直接維持「未設定」）。"""
+    def start(self, on_update: Callable[[JobsView], None] | None = None) -> bool:
+        """啟動背景執行緒；回傳是否有 poller 在跑。
+
+        - 未設定 socket：不起執行緒，維持「未設定」。
+        - 已有執行緒在跑：不起第二個。
+        - 上一個執行緒已 stop 但還沒結束（卡在一次查詢的逾時內）：拒絕，避免兩個
+          poller 並存；等它結束後再呼叫即可。
+        """
+        if not self.client.configured:
+            return False
+        thread = self._thread
+        if thread is not None:
+            if thread.is_alive():
+                return not self._stop.is_set()
+            self._thread = None
         self._on_update = on_update
-        if not self.client.configured or self._thread is not None:
-            return
         self._stop.clear()
         thread = self._thread_factory(target=self._run, name="thala-jobs-poller", daemon=True)
         self._thread = thread
         thread.start()
+        return True
 
-    def stop(self, timeout: float = 1.0) -> None:
+    def stop(self, timeout: float = 0.2) -> bool:
+        """要求停止並最多等 ``timeout`` 秒（UI 執行緒呼叫時不長時間 join）；回傳執行緒是否已結束。
+
+        停止後不再呼叫 on_update。執行緒還卡在查詢時保留 ``_thread``，它會在該次查詢
+        逾時或回覆後自行結束；確認結束前 ``start()`` 不會再起第二個。
+        """
         self._stop.set()
-        thread, self._thread = self._thread, None
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
+        self._on_update = None
+        thread = self._thread
+        if thread is None:
+            return True
+        if thread is not threading.current_thread():
+            thread.join(max(timeout, 0.0))
+        if thread.is_alive():
+            return False
+        self._thread = None
+        return True
+
+    @property
+    def running(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -222,7 +259,7 @@ class ThalaJobsPoller:
         with self._lock:
             self._latest = view
         callback = self._on_update
-        if callback is not None:
+        if callback is not None and not self._stop.is_set():
             try:
                 callback(view)
             except Exception:  # noqa: BLE001 - UI 通知失敗不影響輪詢
@@ -242,12 +279,18 @@ class ThalaJobsPoller:
         try:
             with self.client.session() as session:
                 view = self._poll_session(session)
+        except _Stopped:
+            return self.latest()
         except Exception as exc:  # noqa: BLE001 - 背景執行緒不可死，也不可拖垮 UI
+            if self._stop.is_set():
+                return self.latest()
             view = view_for_error(exc)
         return self._publish(view)
 
     def _poll_session(self, session: MonitorSession) -> JobsView:
         result = self._ensure_consumer().sync(session)
+        if self._stop.is_set():
+            raise _Stopped()
         if result.snapshot is not None and result.queue is not None:
             snapshot, queue = result.snapshot, result.queue
         else:
@@ -272,6 +315,8 @@ class ThalaJobsPoller:
             self._jobs.pop(ref, None)
 
     def _inspect_jobs(self, session: MonitorSession, snapshot: StatusSnapshot) -> None:
-        self._claim_of = inspect_jobs(session, snapshot, self._jobs, self.max_inspects)
+        self._claim_of = inspect_jobs(session, snapshot, self._jobs, self.max_inspects, self._stop.is_set)
+        if self._stop.is_set():
+            raise _Stopped()
         while len(self._jobs) > JOB_CACHE_LIMIT:
             self._jobs.popitem(last=False)

@@ -141,6 +141,9 @@ MANAGER_TICK_DISABLED_NOTICE = (
 # reads, so it can't pile up the way an unbounded scan would.
 REFRESH_INTERVAL_SECONDS = 30.0
 DOUBLE_CLICK_SECONDS = 0.4
+#: UI 執行緒每秒看一次 poller 的最新結果（只比對物件身分，有變才重畫）。
+# 不用 call_from_thread：它會阻塞背景執行緒等 UI，關閉時可能互相卡住。
+JOBS_UI_CHECK_SECONDS = 1.0
 
 # htop 風系統監控要「即時但不吃資源」：把「高頻 /proc 監控」與「低頻 tmux pane 重載」拆成兩個 tick。
 # 這條只讀 /proc（CPU/Mem/Swp/I/O/Net）＋就地更新 banner 一個 widget——不 fork tmux、不重建清單，
@@ -196,6 +199,7 @@ class CockpitApp(App[None]):
         self._last_work_items: tuple[str, ...] | None = None
         # WP-C6：JOBS 由背景 poller 查 thala monitor；UI 只讀最新結果，永不阻塞。
         self.jobs_poller = jobs_poller or ThalaJobsPoller.from_env()
+        self._last_jobs_view: JobsView | None = None
 
     @classmethod
     def from_snapshot(
@@ -243,6 +247,7 @@ class CockpitApp(App[None]):
         try:
             self.set_interval(REFRESH_INTERVAL_SECONDS, self._on_refresh_tick)
             self.set_interval(SYSMON_INTERVAL_SECONDS, self._on_sysmon_tick)
+            self.set_interval(JOBS_UI_CHECK_SECONDS, self._check_jobs_update)
         except AttributeError:
             pass
         # Ensure a focusable widget is focused so Pilot key presses reach the app
@@ -252,30 +257,23 @@ class CockpitApp(App[None]):
         except Exception:
             # fallback stubs may not support focus; ignore
             pass
-        # 背景輪詢 thala：結果回來時切回 UI 執行緒重畫 JOBS（未設定 socket 時不起執行緒）。
+        # 背景輪詢 thala（未設定 socket 時不起執行緒）；UI 由 _check_jobs_update 取結果。
         try:
-            self.jobs_poller.start(on_update=self._on_jobs_update)
+            self.jobs_poller.start()
         except Exception:
             pass
 
     def on_unmount(self) -> None:
+        # 只要求停止、短暫等待；背景執行緒若卡在一次查詢，會在該次逾時後自行結束。
         try:
             self.jobs_poller.stop()
         except Exception:
             pass
 
-    def _on_jobs_update(self, _view: JobsView) -> None:
-        """poller 執行緒的回呼：只排程 UI 重畫，不在背景執行緒碰 widget。"""
-        callback = getattr(self, "call_from_thread", None)
-        if not callable(callback):
+    def _check_jobs_update(self) -> None:
+        """UI 執行緒定期檢查 poller 是否有新結果；有才重畫 JOBS 與狀態卡。"""
+        if self.jobs_poller.latest() is self._last_jobs_view:
             return
-        try:
-            callback(self._after_jobs_update)
-        except Exception:
-            # app 尚未啟動或已結束（call_from_thread 會 raise）：下一個 refresh tick 再畫。
-            pass
-
-    def _after_jobs_update(self) -> None:
         try:
             self._refresh_jobs_panel()
         except Exception:
@@ -645,6 +643,7 @@ class CockpitApp(App[None]):
         # 最新 JobsView（WP-C6），這裡只讀不查，thala 不可用時顯示 degraded。
         jobs_widget = self.query_one("#global-jobs", JobsPanel)
         view = self.jobs_poller.latest()
+        self._last_jobs_view = view
         title, subtitle = jobs_border(view)
         if self._jobs_collapsed:
             self._set_border(jobs_widget, title.replace("JOBS", "JOBS ▸", 1), subtitle)
