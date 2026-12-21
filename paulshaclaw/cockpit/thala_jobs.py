@@ -85,17 +85,23 @@ def claim_color(claim: ClaimView) -> str:
     return _WAIT_START
 
 
-def _job_segments(job: JobLine) -> tuple[tuple[str, str], ...]:
+def _job_segments(job: JobLine, width: int) -> tuple[tuple[str, str], ...]:
+    """job 子列：``• 角色 ref · stage · persona · agent_model · 拒絕原因``，不超過 ``width``。
+
+    預算不夠時從尾端整項丟（ref 緊接在角色後，最後才丟），角色字太長才截短。
+    """
     color = _MARK_COLORS.get(job.role_label, _NEUTRAL)
-    text = f"{job.stage} · {job.persona} · {job.agent_model} · {job.ref.label}"
-    if job.refusals:
-        text += f" · {'、'.join(job.refusals)}"
-    return ((f"• {job.role_label} ", color), (text, ""))
+    head = _truncate(f"{_GLYPH}{job.role_label} ", width)
+    parts = (job.ref.label, job.stage, job.persona, job.agent_model, "、".join(job.refusals))
+    text = _fit_trailer(parts, width - _display_width(head))
+    return ((head, color), (text, ""))
 
 
-def _claim_children(claim: ClaimView) -> tuple[JobsNodeSpec, ...]:
+def _claim_children(claim: ClaimView, child_width: int) -> tuple[JobsNodeSpec, ...]:
+    """子節點；job 列依 ``child_width``（扣掉 guide 縮排後的可寫寬度）排。原因、待回答與
+    投影錯誤是 thala 給的說明文字，原樣保留、超寬交給 Tree 的橫向捲動。"""
     children: list[JobsNodeSpec] = [
-        JobsNodeSpec(key=f"{claim.claim}/job/{job.role}/{job.ref.label}", segments=_job_segments(job))
+        JobsNodeSpec(key=f"{claim.claim}/job/{job.role}/{job.ref.label}", segments=_job_segments(job, child_width))
         for job in claim.jobs
     ]
     for index, reason in enumerate(claim.reasons):
@@ -178,7 +184,8 @@ def _main_row_segments(
 
 
 def _claim_spec(claim: ClaimView, claim_col: int, width: int, depth: int = 1) -> JobsNodeSpec:
-    children = _claim_children(claim)
+    # 子節點在下一層：多一層 guide 縮排，且是葉節點（沒有展開箭頭）。
+    children = _claim_children(claim, width - _GUIDE_WIDTH * depth)
     rest_width = width - _GUIDE_WIDTH * (depth - 1) - _ARROW_WIDTH
     segments = list(_main_row_segments(claim, claim_col, rest_width))
     if not children:
@@ -213,7 +220,9 @@ def build_claim_nodes(view: JobsView, width: int) -> tuple[JobsNodeSpec, ...]:
     """
     open_claims = view.open_claims
     closed = view.closed_claims
-    specs = [_claim_spec(claim, _claim_column(open_claims, width), width) for claim in open_claims]
+    # claim 欄寬全批共用：只算一次（放在推導式裡每個 claim 重算會變成 O(n²)，跑在 UI 執行緒）。
+    open_col = _claim_column(open_claims, width)
+    specs = [_claim_spec(claim, open_col, width) for claim in open_claims]
     if closed:
         closed_col = _claim_column(closed, width - _GUIDE_WIDTH)
         label = _truncate(f"已結案（status 內）{len(closed)} 件", width - _ARROW_WIDTH - _display_width(_GLYPH))

@@ -148,8 +148,8 @@ def test_job_children_show_stage_persona_agent_model_or_missing():
     )
     (spec,) = build_claim_nodes(view, 120)
     children = [_text(child) for child in spec.children]
-    assert children[0] == "• 執行中 build · builder · codex/m-1 · job-1#1"
-    assert children[1] == f"• 等待啟動 {MISSING} · {MISSING} · {MISSING} · job-2#1"
+    assert children[0] == "• 執行中 job-1#1 · build · builder · codex/m-1"
+    assert children[1] == f"• 等待啟動 job-2#1 · {MISSING} · {MISSING} · {MISSING}"
     assert spec.expand  # 執行中的 claim 預設展開
 
 
@@ -691,3 +691,101 @@ def test_view_ignores_claim_closed_event_until_status_has_closure():
         state.claims[0]["running_jobs"] = []
         settled = poller.poll_once()
     assert settled.claims[0].closed and settled.claims[0].closure_label == "已結案（cancel）"
+
+
+# -- job 子列寬度預算與大量 claim 重建時間（收尾 minor #1、#2） ------------------------
+
+
+def _job_rows(specs, depth=1):
+    """(含 guide 縮排的顯示寬度, 文字)：所有 job 子列（包含已結案群裡 claim 的 job）。"""
+    for spec in specs:
+        for child in spec.children:
+            if "/job/" in child.key:
+                text = "".join(t for t, _ in child.segments)
+                yield _GUIDE * depth + _display_width(text), text
+        if spec.key == "__closed__":
+            yield from _job_rows(spec.children, depth + 1)
+
+
+@pytest.mark.parametrize("width", [24, 40, 60, 88, 200])
+def test_job_rows_never_exceed_width(width):
+    view = _crowded_view()
+    rows = list(_job_rows(build_claim_nodes(view, width)))
+    assert len(rows) == 4  # 執行中、等待啟動、兩筆啟動受阻
+    for row_width, text in rows:
+        assert row_width <= width, (width, text)
+
+
+def test_job_rows_keep_role_and_ref_before_details_when_narrow():
+    rows = [text for _, text in _job_rows(build_claim_nodes(_crowded_view(), 40))]
+    assert rows[0].startswith("• 執行中 job-1#1")
+    wide = [text for _, text in _job_rows(build_claim_nodes(_crowded_view(), 200))]
+    assert wide[2] == f"• 啟動受阻 job-2#3 · {MISSING} · {MISSING} · {MISSING} · reservation_invalid"
+
+
+def test_rebuilding_many_claims_is_linear_enough_for_the_ui_thread():
+    claims = [
+        claim_status(
+            f"claim-{index:05d}",
+            running_jobs=[{"job": f"job-{index:05d}", "attempt": 1}],
+            target_branch=f"feature/{index}-x",
+            closure={"reject": {"reason": "r", "decided_by": "d"}} if index % 5 == 0 else None,
+        )
+        for index in range(2000)
+    ]
+    view = jobs_view_from(claims)
+    started = time.perf_counter()
+    specs = build_claim_nodes(view, 120)
+    elapsed = time.perf_counter() - started
+    assert len(specs) == 1601  # 1600 個未結案 + 已結案群
+    # 寬鬆門檻（O(n²) 時 1000 個就約 1.7 秒）；只防退化，不量效能。
+    assert elapsed < 1.5, elapsed
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class TreeHorizontalOverflowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expanded_claims_and_jobs_fit_the_panel_without_horizontal_scroll(self):
+        """實際交給 Tree 排版：主列與 job 子列全展開後，虛擬寬度不超過面板寬度。
+
+        原因行是 thala 的說明文字，刻意不截斷（交給橫向捲動），所以 fixture 不帶原因。
+        """
+        from textual.app import App
+
+        from paulshaclaw.cockpit.jobs_panel import JobsPanel
+
+        class Host(App):
+            def compose(self):
+                yield JobsPanel(id="global-jobs")
+
+        view = jobs_view_from(
+            [
+                claim_status(
+                    "claim-with-a-rather-long-identifier-0001",
+                    repo="owner/sample-repo-with-long-name",
+                    target_branch="feature/393-thala-jobs-claim-centric-panel",
+                    running_jobs=[{"job": "job-with-long-identifier-1", "attempt": 12}],
+                    pending_launch=[{"job": "job-2", "attempt": 3}],
+                    launch_refusals=[[{"job": "job-2", "attempt": 3}, ["reservation_invalid", "job_not_current"]]],
+                    pending_answers=1,
+                ),
+                claim_status("claim-closed", closure={"done": {}}),
+            ]
+        )
+        # 對照：不套預算時最長的 job 子列（含 guide 縮排）比 50 欄面板寬，這個檢查不是空驗證。
+        unbudgeted = max(
+            _display_width(f"• {job.role_label} {job.ref.label} · -- · -- · -- · {'、'.join(job.refusals)}")
+            for job in view.claims[0].jobs
+        )
+        assert unbudgeted + _GUIDE > 50
+        for width in (50, 80):
+            app = Host()
+            async with app.run_test(size=(width, 30)) as pilot:
+                panel = app.query_one("#global-jobs", JobsPanel)
+                panel.set_nodes(lambda w: build_claim_nodes(view, w))
+                await pilot.pause()
+                for node in panel.root.children:
+                    node.expand()
+                    for child in node.children:
+                        child.expand()
+                await pilot.pause()
+                assert panel.virtual_size.width <= panel.size.width, (width, panel.virtual_size, panel.size)
