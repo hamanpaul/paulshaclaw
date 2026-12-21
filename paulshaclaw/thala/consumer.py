@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from .monitor import (
+from paulshaclaw.thala.monitor import (
     CursorExpired,
     DecisionItem,
     MonitorSession,

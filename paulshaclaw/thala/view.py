@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from .monitor import (
+from paulshaclaw.thala.monitor import (
     ClaimStatus,
     DecisionItem,
     JobDetail,

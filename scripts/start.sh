@@ -46,34 +46,20 @@ start_bot_supervised() {
 operator_python_has_runtime() {
   local python="${1:-}"
   local repo="${2:?repo root is required}"
-  local probe=$'import paulsha_cortex.cli\nimport paulshaclaw.cost.config\nimport paulshaclaw.cockpit.app\nimport textual'
+  local probe=$'import paulshaclaw.cost.config\nimport paulshaclaw.cockpit.app\nimport textual'
   [[ -n "$python" && -x "$python" ]] || return 1
   PYTHONPATH="$repo" "$python" -c "$probe" >/dev/null 2>&1
 }
 
-cortex_console_python() {
-  local cortex_bin shebang python
-  cortex_bin="$(command -v cortex 2>/dev/null || true)"
-  [[ -n "$cortex_bin" && -r "$cortex_bin" ]] || return 1
-  IFS= read -r shebang < "$cortex_bin" || return 1
-  [[ "$shebang" == "#!"* ]] || return 1
-  python="${shebang#\#!}"
-  [[ "$python" == /* && -x "$python" ]] || return 1
-  printf '%s\n' "$python"
-}
-
 resolve_operator_python() {
   local repo="${1:?repo root is required}"
-  local cortex_python=""
   local candidate
   local -a candidates=()
 
-  cortex_python="$(cortex_console_python || true)"
   candidates=(
     "$(command -v "${PSC_PYTHON:-}" 2>/dev/null || true)"
     "$repo/.venv/bin/python"
     "$(command -v python3 2>/dev/null || true)"
-    "$cortex_python"
   )
   for candidate in "${candidates[@]}"; do
     if operator_python_has_runtime "$candidate" "$repo"; then
@@ -85,12 +71,12 @@ resolve_operator_python() {
 }
 
 # preflight needs a Python that can execute the repository test suite, which
-# imports the repo runtime (paulsha_cortex, textual) on collection.  A system
+# imports the repo runtime (textual) on collection.  A system
 # python3 that only provides pytest must be rejected here: accepting it turns a
 # missing runtime into a wall of collection errors (#344).  The build frontend is
 # checked and installed by scripts/preflight-tests.sh after this resolver
 # selects the interpreter.
-PREFLIGHT_RUNTIME_MODULES=(pytest paulsha_cortex textual)
+PREFLIGHT_RUNTIME_MODULES=(pytest textual)
 
 preflight_python_has_runtime() {
   local python="${1:-}"
@@ -117,11 +103,9 @@ preflight_python_reject_reason() {
 
 resolve_preflight_python() {
   local repo="${1:?repo root is required}"
-  local cortex_python=""
   local candidate label i
   local -a candidates=() labels=()
 
-  cortex_python="$(cortex_console_python || true)"
   # VIRTUAL_ENV sits before the repo .venv because governance engines run
   # preflight in a sanitized env that only forwards VIRTUAL_ENV (not PSC_PYTHON);
   # exporting it is how the manager points a bare worktree at its runtime.
@@ -130,9 +114,8 @@ resolve_preflight_python() {
     "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}"
     "$repo/.venv/bin/python"
     "$(command -v python3 2>/dev/null || true)"
-    "$cortex_python"
   )
-  labels=(PSC_PYTHON VIRTUAL_ENV "repo .venv" "PATH python3" "cortex console")
+  labels=(PSC_PYTHON VIRTUAL_ENV "repo .venv" "PATH python3")
   for candidate in "${candidates[@]}"; do
     if preflight_python_has_runtime "$candidate" "$repo"; then
       printf '%s\n' "$candidate"
@@ -157,211 +140,14 @@ resolve_preflight_python() {
 
 ensure_xdg_runtime_dir() {
   # WSL 的非 login shell 常常沒有 XDG_RUNTIME_DIR，`systemctl --user` 因而
-  # 「Failed to connect to bus」而被誤判成 systemd 不可用，於是重起一份已在
-  # systemd 下常駐的 manager。目錄真的在就把預設值補回來。
+  # 「Failed to connect to bus」而被誤判成 systemd 不可用；start lock 的路徑也
+  # 依賴它。目錄真的在就把預設值補回來。
   local candidate="${1:-/run/user/$(id -u)}"
   if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     return 0
   fi
   if [[ -d "$candidate" && -w "$candidate" ]]; then
     export XDG_RUNTIME_DIR="$candidate"
-  fi
-}
-
-cortex_agents_root() {
-  printf '%s\n' "${PSC_AGENTS_ROOT:-$HOME/.agents}"
-}
-
-cortex_instance() {
-  printf '%s\n' "${PSC_INSTANCE:-cortex}"
-}
-
-# 把 repo 路徑正規化成可比較的形式（#285）：去掉 trailing slash，存在的目錄再
-# 解開 symlink 與 `..`。不存在的路徑保持原樣（只去 trailing slash）——比對的
-# 目的是判斷「是不是同一個 repo」，路徑不存在時無從解析，維持字面比較即可。
-normalize_repo_path() {
-  local candidate="${1%/}"
-  [[ -z "$candidate" ]] && return 0
-  if [[ -d "$candidate" ]]; then
-    (cd "$candidate" 2>/dev/null && pwd -P) && return 0
-  fi
-  printf '%s\n' "$candidate"
-}
-
-cortex_specs_root() {
-  if [[ -n "${PSC_MANAGER_SPECS_DIR:-}" ]]; then
-    printf '%s\n' "$PSC_MANAGER_SPECS_DIR"
-    return 0
-  fi
-  if [[ -n "${PSC_SPECS_ROOT:-}" ]]; then
-    printf '%s\n' "$PSC_SPECS_ROOT"
-    return 0
-  fi
-  printf '%s/specs\n' "$(cortex_agents_root)"
-}
-
-cortex_control_root() {
-  if [[ -n "${PSC_CONTROL_ROOT:-}" ]]; then
-    printf '%s\n' "$PSC_CONTROL_ROOT"
-    return 0
-  fi
-  printf '%s/control\n' "$(cortex_agents_root)"
-}
-
-cortex_tick_interval_seconds() {
-  local interval="${PSC_MANAGER_TICK_INTERVAL_SECONDS:-300}"
-  if [[ ! "$interval" =~ ^[0-9]+$ ]] || (( interval <= 0 )); then
-    interval=300
-  fi
-  printf '%s\n' "$interval"
-}
-
-# manager daemon 以 flock 做 single-instance，所以鎖被持有就代表已有活著的
-# manager（systemd 單元或前一輪 fallback）。用 flock 探測而非讀 lock 檔的 pid：
-# kernel 的鎖狀態才是真相，crash 留下的陳舊 lock 檔會正確地判為 free。
-# `-E 100` 把「拿不到鎖」和其他錯誤分開——只有 100 才算已被持有，開檔失敗等
-# 情況維持原本行為（照常嘗試起 daemon，起不來再 fail-closed）。
-cortex_manager_lock_is_held() {
-  local lock status=0
-  for lock in "$(cortex_control_root)/manager.lock" "$(cortex_control_root)/cortex/manager.lock"; do
-    [[ -f "$lock" ]] || continue
-    status=0
-    flock -n -E 100 "$lock" true || status=$?
-    if (( status == 100 )); then
-      return 0
-    fi
-  done
-  return 1
-}
-
-# monitor 沒有 single-instance 保護，第二份會與既有 monitor 搶同一份 state。
-cortex_monitor_is_running() {
-  local pattern="${PSC_MONITOR_PROC_PATTERN:--m paulsha_cortex.monitor}"
-  pgrep -f -- "$pattern" >/dev/null 2>&1
-}
-
-# cockpit 啟動前的最後把關：只檢查「本輪 fallback 自己起的」進程。PID 未設代表
-# 該角色由 systemd 或既有 daemon 承擔（fallback 刻意跳過），不是啟動失敗。
-verify_cortex_fallback_alive() {
-  if [[ -n "${CORTEX_MONITOR_PID:-}" ]] && ! kill -0 "$CORTEX_MONITOR_PID" 2>/dev/null; then
-    wait "$CORTEX_MONITOR_PID" 2>/dev/null || true
-    echo "cortex fallback monitor exited before cockpit start" >&2
-    return 1
-  fi
-
-  if [[ -n "${CORTEX_MANAGER_PID:-}" ]] && ! kill -0 "$CORTEX_MANAGER_PID" 2>/dev/null; then
-    wait "$CORTEX_MANAGER_PID" 2>/dev/null || true
-    echo "cortex fallback manager exited before cockpit start" >&2
-    return 1
-  fi
-
-  return 0
-}
-
-ensure_cortex_services() {
-  if [[ "${PSC_MANAGER_DISABLED:-0}" == "1" ]]; then
-    echo "cortex services disabled (PSC_MANAGER_DISABLED=1)"
-    return 0
-  fi
-
-  local instance
-  instance="$(cortex_instance)"
-  local -a install_cmd=(
-    "$PY" -m paulsha_cortex.cli install service
-    --instance "$instance"
-    --repo-root "$REPO"
-  )
-  local manager_log="$HOME/.agents/log/cortex-manager.log"
-  local monitor_log="$HOME/.agents/log/cortex-monitor.log"
-
-  start_cortex_local_fallback() {
-    mkdir -p "$HOME/.agents/log"
-    mkdir -p "$(cortex_specs_root)"
-
-    if cortex_monitor_is_running; then
-      echo "cortex monitor 已在運行，fallback 不重起 monitor" >&2
-    else
-      PYTHONPATH="$REPO" "$PY" -m paulsha_cortex.cli monitor 200>&- >>"$monitor_log" 2>&1 &
-      CORTEX_MONITOR_PID=$!
-      if ! kill -0 "$CORTEX_MONITOR_PID" 2>/dev/null; then
-        wait "$CORTEX_MONITOR_PID" 2>/dev/null || true
-        echo "cortex fallback monitor exited before startup" >&2
-        return 1
-      fi
-    fi
-
-    # F1（對抗審查）：fallback 起「常駐 manager daemon」而非 one-shot tick loop——
-    # daemon 才會持 manager.lock、drain ~/.agents/control/requests、寫 manager status；
-    # one-shot tick 不持鎖不 drain，cockpit t / Telegram /manager tick 的請求永不被消費。
-    # F3：鎖已被持有代表 manager 正常運作中，不是啟動失敗——再起一份只會搶不到鎖
-    # 而靜默退出，被下方 gate 判成 startup 失敗並拖垮整個 start.sh。
-    if cortex_manager_lock_is_held; then
-      echo "cortex manager 已在運行（manager.lock 被持有），fallback 不重起 manager daemon" >&2
-    else
-      (
-        PSC_CONTROL_ROOT="${PSC_CONTROL_ROOT:-$HOME/.agents/control}" \
-        PYTHONPATH="$REPO" "$PY" -m paulsha_cortex.coordinator.manager_daemon \
-          --specs-dir "$(cortex_specs_root)"
-      ) 200>&- >>"$manager_log" 2>&1 &
-      CORTEX_MANAGER_PID=$!
-      if ! kill -0 "$CORTEX_MANAGER_PID" 2>/dev/null; then
-        wait "$CORTEX_MANAGER_PID" 2>/dev/null || true
-        echo "cortex fallback manager daemon exited before startup" >&2
-        return 1
-      fi
-    fi
-
-    echo "cortex fallback started (manager daemon pid=${CORTEX_MANAGER_PID:-skipped} monitor pid=${CORTEX_MONITOR_PID:-skipped})" >&2
-    return 0
-  }
-
-  # #285：install service 會就地覆寫 <instance>-manager.env 的 managed keys
-  # （含 PSC_REPO_ROOT、PY）。若該 env 已存在且指向別的 repo，覆寫會劫持他人的
-  # cortex instance——cortex 端的症狀是所有 work-action 掛住，且因現役 daemon 持
-  # 有舊值而潛伏到下次重啟才爆。fail-closed：跳過 install service，沿用既有設定，
-  # 改走 local fallback 並繼續啟動（不中止——commit 9773578 的精神）。
-  # 必須放在 start_cortex_local_fallback 定義之後：bash 呼叫未定義的函式會直接失敗。
-  local manager_env existing_repo_root
-  manager_env="$(cortex_agents_root)/core/runtime/${instance}-manager.env"
-  if [[ -f "$manager_env" ]]; then
-    existing_repo_root="$(grep -E '^PSC_REPO_ROOT=' "$manager_env" 2>/dev/null | head -n1 | cut -d= -f2- || true)"
-    existing_repo_root="${existing_repo_root%\"}"
-    existing_repo_root="${existing_repo_root#\"}"
-    # 正規化後再比：symlink checkout、trailing slash、`/a/../a` 這類等價寫法
-    # 直接字串比對會把「同一個 repo」誤判成別人的，於是錯誤跳過 install service。
-    if [[ -n "$existing_repo_root" ]] \
-      && [[ "$(normalize_repo_path "$existing_repo_root")" != "$(normalize_repo_path "$REPO")" ]]; then
-      echo "警告：${instance}-manager.env 的 PSC_REPO_ROOT 指向 ${existing_repo_root}（非本 repo ${REPO}）；跳過 cortex install service，沿用既有設定不覆寫（#285）" >&2
-      start_cortex_local_fallback
-      return $?
-    fi
-  fi
-
-  if ! "${install_cmd[@]}"; then
-    echo "cortex install service failed; starting local fallback" >&2
-    start_cortex_local_fallback
-    return $?
-  fi
-
-  if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
-    echo "cortex services installed; systemctl --user unavailable, starting local fallback" >&2
-    start_cortex_local_fallback
-    return $?
-  fi
-
-  # F2（對抗審查）：cutover 順序——啟用 cortex 前先停用舊 paulshaclaw manager 單元，
-  # 否則舊 timer 仍 enabled、指向已刪的舊 service 腳本，或與新 manager 搶同一 control root。
-  for legacy in paulshaclaw-manager.timer paulshaclaw-manager.service; do
-    systemctl --user stop "$legacy" 2>/dev/null || true
-    systemctl --user disable "$legacy" 2>/dev/null || true
-  done
-
-  if systemctl --user enable --now "${instance}-manager.timer" "${instance}-monitor.service"; then
-    echo "cortex services enabled (${instance}-manager.timer ${instance}-monitor.service)"
-  else
-    echo "cortex services enable/start failed; starting local fallback" >&2
-    start_cortex_local_fallback
-    return $?
   fi
 }
 
@@ -376,11 +162,12 @@ ensure_xdg_runtime_dir
 # REPO/PY 解析必須在 lock 之前：接管 helper（launcher.lock takeover）需要 PY。
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$script_dir/.." && pwd)"
-# The operator runtime needs both the governance client and the Textual cockpit.
-# Prefer PSC_PYTHON, then the repo .venv, system python3, and finally the Python
-# from the cortex console-script shebang. A cortex-only pipx venv is rejected.
+# The operator runtime needs the Textual cockpit and the paulshaclaw package.
+# Prefer PSC_PYTHON, then the repo .venv, then system python3.  Thala M6: no
+# orchestration-plane package is required; Thala is reached over its read-only
+# consumer socket (PSC_THALA_CONSUMER_SOCKET).
 if ! PY="$(resolve_operator_python "$REPO")"; then
-  echo "找不到同時含 paulsha_cortex 與 textual 的 python——請在 repo 執行 'python3 -m venv .venv && .venv/bin/python -m pip install --upgrade --force-reinstall -e .'（或設 PSC_PYTHON 指向具備完整 operator runtime 的 python）" >&2
+  echo "找不到含完整 operator runtime（paulshaclaw、textual）的 python——請在 repo 執行 'python3 -m venv .venv && .venv/bin/python -m pip install --upgrade --force-reinstall -e .'（或設 PSC_PYTHON 指向具備完整 operator runtime 的 python）" >&2
   exit 1
 fi
 
@@ -434,29 +221,17 @@ cleanup() {
   CLEANED_UP=1
   trap - EXIT INT TERM
 
-  for pid in "${TELEGRAM_PID:-}" "${DREAM_PID:-}" "${COCKPIT_PID:-}" "${COST_REFRESH_PID:-}" "${CORTEX_MONITOR_PID:-}"; do
+  for pid in "${TELEGRAM_PID:-}" "${DREAM_PID:-}" "${COCKPIT_PID:-}" "${COST_REFRESH_PID:-}"; do
     if [[ -n "${pid}" ]]; then
       kill -TERM "$pid" 2>/dev/null || true
     fi
   done
 
-  for pid in "${TELEGRAM_PID:-}" "${DREAM_PID:-}" "${COCKPIT_PID:-}" "${COST_REFRESH_PID:-}" "${CORTEX_MONITOR_PID:-}"; do
+  for pid in "${TELEGRAM_PID:-}" "${DREAM_PID:-}" "${COCKPIT_PID:-}" "${COST_REFRESH_PID:-}"; do
     if [[ -n "${pid}" ]]; then
       wait "$pid" 2>/dev/null || true
     fi
   done
-  if [[ -n "${CORTEX_MANAGER_PID:-}" ]]; then
-    kill -TERM "$CORTEX_MANAGER_PID" 2>/dev/null || true
-    local shutdown_checks=100
-    while (( shutdown_checks > 0 )) && kill -0 "$CORTEX_MANAGER_PID" 2>/dev/null; do
-      sleep 0.05
-      shutdown_checks=$((shutdown_checks - 1))
-    done
-    if kill -0 "$CORTEX_MANAGER_PID" 2>/dev/null; then
-      kill -KILL "$CORTEX_MANAGER_PID" 2>/dev/null || true
-    fi
-    wait "$CORTEX_MANAGER_PID" 2>/dev/null || true
-  fi
 }
 
 cleanup_term() {
@@ -556,7 +331,8 @@ else
   exit 1
 fi
 
-ensure_cortex_services
+# Thala M6（WP-C9）：start.sh 不安裝、偵測或啟動任何編排平面服務；cockpit 與
+# bot 只經 Thala 的唯讀 consumer socket 查詢狀態。
 
 # Stagger heavy service startups so their interpreter/import bursts do not all
 # land on the same second and recreate the boot-time memory spike.
@@ -611,8 +387,6 @@ fi
 # Keep the cockpit launch off the prior startup second as well so the last
 # large TUI process does not stack onto the same burst.
 sleep 2
-
-verify_cortex_fallback_alive || exit 1
 
 # Stage 11: cockpit TUI (background with real stdin so Textual gets a TTY)
 # Background processes default to /dev/null stdin; Textual raises

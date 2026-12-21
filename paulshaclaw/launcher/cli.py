@@ -4,8 +4,8 @@
 - `paulshaclaw down`：接管（停掉）現任持有者後不啟動，回報結果。
 - `paulshaclaw status`：印 lock holder metadata 與操作面 unit 狀態 JSON。
 
-與 `psc`（paulshaclaw.cli，cortex dispatcher）語意分離：本入口不轉發任何
-cortex 子命令、不 import paulshaclaw.cli。執行期鎖定自身安裝版本，全程不讀
+與 `psc`（paulshaclaw.cli，相容 dispatcher）語意分離：本入口不轉發任何
+子命令、不 import paulshaclaw.cli。執行期鎖定自身安裝版本，全程不讀
 repo 工作樹。
 """
 from __future__ import annotations

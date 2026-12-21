@@ -14,8 +14,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Mapping
 
-from .consumer import CursorStore, CursorStoreLike, ThalaConsumer
-from .monitor import (
+from paulshaclaw.thala.consumer import CursorStore, CursorStoreLike, ThalaConsumer
+from paulshaclaw.thala.monitor import (
     DecisionItem,
     IncompatibleProtocol,
     JobDetail,
@@ -29,7 +29,7 @@ from .monitor import (
     ThalaNotConfigured,
     ThalaUnavailable,
 )
-from .view import (
+from paulshaclaw.thala.view import (
     STATE_DEGRADED,
     STATE_INCOMPATIBLE,
     STATE_NOT_CONFIGURED,
