@@ -1,0 +1,415 @@
+"""cockpit JOBS 改以 claim 為中心、資料來自 thala monitor（paulshaclaw#393，M6 WP-C6／C10）。
+
+fixture 一律用合成值，不放真實的 claim、job 或 runtime 識別碼。
+"""
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+
+import pytest
+
+from paulshaclaw.cockpit.thala_jobs import build_claim_nodes, jobs_border, jobs_message
+from paulshaclaw.thala.consumer import CursorStore, MemoryCursorStore
+from paulshaclaw.thala.monitor import JobDetail, JobRef, ThalaMonitorClient
+from paulshaclaw.thala.poller import ThalaJobsPoller
+from paulshaclaw.thala.view import (
+    MARK_ANSWER_PENDING,
+    MARK_AWAITING_ANSWER,
+    MARK_LAUNCH_REFUSED,
+    MARK_LAUNCH_REFUSED_HISTORY,
+    MARK_NEEDS_CANCEL,
+    MARK_PENDING_LAUNCH,
+    MARK_RUNNING,
+    MISSING,
+    STATE_DEGRADED,
+    STATE_INCOMPATIBLE,
+    STATE_NOT_CONFIGURED,
+    STATE_OK,
+    STATE_PENDING,
+    STATE_UNAVAILABLE,
+)
+from thala_fake_monitor import (
+    FakeMonitorServer,
+    FakeMonitorState,
+    claim_status,
+    job_inspect,
+    jobs_view_from,
+    runtime_view,
+)
+
+READ_ONLY_QUERIES = {"runtime_status", "status", "decision_queue", "events", "inspect", "next_step", "recent_closures"}
+
+
+def _text(spec) -> str:
+    out = "".join(text for text, _ in spec.segments)
+    for child in spec.children:
+        out += "\n" + _text(child)
+    return out
+
+
+def _claim(view, claim_id):
+    return next(claim for claim in view.claims if claim.claim == claim_id)
+
+
+# -- ingest、標記與渲染 -------------------------------------------------------------
+
+
+def test_running_pending_answer_and_retry_exhausted_claims_get_their_marks():
+    view = jobs_view_from(
+        [
+            claim_status("claim-run", running_jobs=[{"job": "job-r", "attempt": 1}]),
+            claim_status("claim-wait", pending_launch=[{"job": "job-w", "attempt": 2}]),
+            claim_status("claim-ask"),
+            claim_status("claim-retry", rendered={"actions": [], "blocked_reasons": [{"retry_exhausted": "build"}]}),
+            claim_status("claim-strings", rendered={"actions": ["受阻：等待授權版本變更", ""]}),
+        ],
+        [
+            ["claim-ask", {"final_approval": "ship-1"}],
+            ["claim-retry", {"resolve_blocked": {"retry_exhausted": "build"}}],
+        ],
+    )
+    assert _claim(view, "claim-run").marks == (MARK_RUNNING,)
+    assert _claim(view, "claim-wait").marks == (MARK_PENDING_LAUNCH,)
+    assert _claim(view, "claim-ask").marks == (MARK_AWAITING_ANSWER,)
+    assert _claim(view, "claim-retry").marks == (MARK_AWAITING_ANSWER, MARK_NEEDS_CANCEL)
+    strings = _claim(view, "claim-strings")
+    # 只有字串原因的受阻 claim：原樣顯示、不拿字串判斷狀態（沒有任何標記）。
+    assert strings.marks == ()
+    assert strings.reasons == ("受阻：等待授權版本變更",)
+    # 等人的排最前、執行中其次。
+    assert [claim.claim for claim in view.claims][:2] == ["claim-ask", "claim-retry"]
+
+
+def test_multiple_marks_hold_simultaneously_without_overriding():
+    view = jobs_view_from(
+        [
+            claim_status(
+                "claim-multi",
+                running_jobs=[{"job": "job-1", "attempt": 1}],
+                pending_launch=[{"job": "job-2", "attempt": 3}],
+                launch_refusals=[
+                    [{"job": "job-2", "attempt": 3}, ["reservation_invalid"]],
+                    [{"job": "job-2", "attempt": 1}, ["job_not_current"]],
+                ],
+                pending_answers=2,
+            )
+        ],
+        [["claim-multi", {"approve_child_claim": "child-a"}]],
+    )
+    claim = view.claims[0]
+    assert claim.marks == (
+        MARK_AWAITING_ANSWER,
+        MARK_RUNNING,
+        MARK_PENDING_LAUNCH,
+        MARK_LAUNCH_REFUSED,
+        MARK_LAUNCH_REFUSED_HISTORY,
+        MARK_ANSWER_PENDING,
+    )
+    refusals = [job for job in claim.jobs if job.role == "refused"]
+    assert [(job.ref.attempt, job.current) for job in refusals] == [(3, True), (1, False)]
+    text = _text(build_claim_nodes(view, 100)[0])
+    for mark in claim.marks:
+        assert f"[{mark}]" in text
+    assert "啟動受阻（歷史 attempt）" in text
+
+
+def test_historical_refusal_only_is_marked_history_not_current():
+    view = jobs_view_from(
+        [claim_status("claim-h", launch_refusals=[[{"job": "job-1", "attempt": 1}, ["agent_model_ineligible"]]])]
+    )
+    assert view.claims[0].marks == (MARK_LAUNCH_REFUSED_HISTORY,)
+
+
+def test_empty_actions_and_empty_refusal_lists_render_without_children():
+    view = jobs_view_from([claim_status("claim-empty", rendered={"actions": []}, launch_refusals=[])])
+    (spec,) = build_claim_nodes(view, 100)
+    assert spec.children == ()
+    assert spec.segments[0][0].startswith("  ")  # 無子列補兩格與 Tree 箭頭對齊
+
+
+def test_job_children_show_stage_persona_agent_model_or_missing():
+    details = {
+        JobRef("job-1", 1): JobDetail(JobRef("job-1", 1), "build", "builder", "codex/m-1", "launched", True, None)
+    }
+    view = jobs_view_from(
+        [
+            claim_status(
+                "claim-a",
+                running_jobs=[{"job": "job-1", "attempt": 1}],
+                pending_launch=[{"job": "job-2", "attempt": 1}],
+            )
+        ],
+        details=details,
+    )
+    (spec,) = build_claim_nodes(view, 120)
+    children = [_text(child) for child in spec.children]
+    assert children[0] == "• 執行中 build · builder · codex/m-1 · job-1#1"
+    assert children[1] == f"• 等待啟動 {MISSING} · {MISSING} · {MISSING} · job-2#1"
+    assert spec.expand  # 執行中的 claim 預設展開
+
+
+def test_missing_unknown_fields_and_unknown_enum_variants_are_tolerated():
+    view = jobs_view_from(
+        [
+            {"claim": "claim-min"},  # 幾乎所有欄位都缺
+            claim_status(
+                "claim-unknown",
+                brand_new_field={"nested": [1]},
+                rendered={
+                    "actions": ["x"],
+                    "blocked_reasons": ["brand_new_unit_variant", {"brand_new_variant": {"a": 1}}],
+                    "waiting_conditions": [{"brand_new_wait": "sub"}],
+                    "brand_new_rendered": True,
+                },
+                launch_refusals=[[{"job": "job-1", "attempt": 1}, ["brand_new_refusal"]]],
+                closure={"brand_new_closure": {}},
+            ),
+        ],
+        [["claim-min", "brand_new_question"], ["claim-min", {"brand_new_struct_question": {"x": 1}}]],
+        runtime=runtime_view() | {"brand_new_runtime": 1},
+    )
+    minimal = _claim(view, "claim-min")
+    assert (minimal.repo, minimal.target_branch, minimal.issue, minimal.workflow_kind) == (MISSING,) * 4
+    assert minimal.questions == ("brand_new_question", "brand_new_struct_question")
+    assert minimal.freshness == f"推導 {MISSING}"
+    unknown = _claim(view, "claim-unknown")
+    assert unknown.closed and unknown.closure_label == "已結案（brand_new_closure）"
+    rendered = "\n".join(_text(spec) for spec in build_claim_nodes(view, 100))
+    assert "claim-min" in rendered and "claim-unknown" in rendered
+
+
+def test_freshness_and_identity_fields_are_shown():
+    view = jobs_view_from(
+        [
+            claim_status(
+                "claim-a",
+                derived_unix=1_000,
+                repo="owner/sample-repo",
+                target_branch="feature/1-x",
+                issue="owner/sample-repo#1",
+            )
+        ],
+        now=1_090,
+    )
+    text = _text(build_claim_nodes(view, 140)[0])
+    assert "推導 1m前" in text
+    assert "sample-repo" in text and "feature/1-x" in text
+
+
+def test_closed_claims_sink_into_collapsed_group():
+    view = jobs_view_from(
+        [
+            claim_status("claim-done", closure={"done": {"ship_candidate": "s", "merge_operation": "o", "merge_commit": "c", "closing_operations": []}}),
+            claim_status("claim-open"),
+        ]
+    )
+    specs = build_claim_nodes(view, 100)
+    assert [spec.key for spec in specs] == ["claim-open", "__closed__"]
+    assert specs[1].expand is False
+    assert "已結案（done）" in _text(specs[1])
+
+
+def test_open_count_comes_from_thala_open_claim_count():
+    view = jobs_view_from([claim_status("claim-a")], runtime=runtime_view(open_claims=5))
+    assert jobs_border(view) == ("JOBS · 5 open", "thala")
+
+
+@pytest.mark.parametrize(
+    ("state", "subtitle"),
+    [
+        (STATE_PENDING, "thala · 查詢中"),
+        (STATE_NOT_CONFIGURED, "thala · 未設定"),
+        (STATE_INCOMPATIBLE, "thala · 不相容"),
+        (STATE_UNAVAILABLE, "degraded"),
+        (STATE_DEGRADED, "degraded"),
+    ],
+)
+def test_non_ok_states_render_a_single_message(state, subtitle):
+    from paulshaclaw.thala.view import JobsView
+
+    view = JobsView(state=state, reason="r")
+    assert jobs_border(view) == ("JOBS", subtitle)
+    message, _ = jobs_message(view)
+    assert message
+
+
+# -- 背景 poller ---------------------------------------------------------------------
+
+
+def _poller(server: FakeMonitorServer | None, **kwargs) -> ThalaJobsPoller:
+    client = ThalaMonitorClient(server.path if server else None, timeout=kwargs.pop("timeout", 2))
+    return ThalaJobsPoller(client, store=kwargs.pop("store", MemoryCursorStore()), **kwargs)
+
+
+def test_poller_end_to_end_matches_thala_open_count_and_jobs(tmp_path):
+    state = FakeMonitorState(
+        runtime=runtime_view(open_claims=2),
+        claims=[
+            claim_status(
+                "claim-a",
+                running_jobs=[{"job": "job-1", "attempt": 1}],
+                pending_launch=[{"job": "job-2", "attempt": 1}],
+            ),
+            claim_status("claim-b"),
+        ],
+        queue=[["claim-b", {"final_approval": "ship-1"}]],
+    )
+    state.jobs[("claim-a", "job-1", 1)] = job_inspect("claim-a", "job-1", 1, stage="build", persona="builder", harness="codex", model="m-1")
+    state.jobs[("claim-a", "job-2", 1)] = job_inspect("claim-a", "job-2", 1, stage="review", persona="reviewer", harness="claude", model="m-2")
+    store = CursorStore(tmp_path / "cursor.json")
+    with FakeMonitorServer(state) as server:
+        poller = _poller(server, store=store)
+        view = poller.poll_once()
+        assert view.state == STATE_OK
+        assert view.open_count == 2 and view.open_count_source == "thala"
+        claim_a = _claim(view, "claim-a")
+        assert [(job.role, job.stage, job.persona, job.agent_model) for job in claim_a.jobs] == [
+            ("running", "build", "builder", "codex/m-1"),
+            ("pending", "review", "reviewer", "claude/m-2"),
+        ]
+        assert _claim(view, "claim-b").marks == (MARK_AWAITING_ANSWER,)
+        # 第二輪：cursor 有效 → 重播事件；job 細節走快取，不再 inspect。
+        inspects_before = len(server.queries("inspect"))
+        second = poller.poll_once()
+        assert second.sync_note == "replay:ok"
+        assert len(server.queries("inspect")) == inspects_before
+        assert {query["query"] for query in server.queries()} <= READ_ONLY_QUERIES
+    assert store.load() is not None  # cursor 已保存（§5.3）
+
+
+def test_poller_event_for_claim_invalidates_job_cache():
+    state = FakeMonitorState(claims=[claim_status("claim-a", running_jobs=[{"job": "job-1", "attempt": 1}])])
+    state.jobs[("claim-a", "job-1", 1)] = job_inspect("claim-a", "job-1", 1, stage="build", persona="builder", harness="codex", model="m-1")
+    with FakeMonitorServer(state) as server:
+        poller = _poller(server)
+        poller.poll_once()
+        poller.poll_once()
+        assert len(server.queries("inspect")) == 1
+        state.add_notification("job_launched", "claim-a")
+        poller.poll_once()
+        assert len(server.queries("inspect")) == 2
+
+
+@pytest.mark.parametrize("failure", ["eof", "hang", "malformed", "missing"])
+def test_poller_degrades_on_timeout_eof_or_failure(failure):
+    if failure == "missing":
+        view = ThalaJobsPoller(ThalaMonitorClient("/nonexistent/thala/monitor.sock", timeout=0.3), store=MemoryCursorStore()).poll_once()
+        assert view.state == STATE_UNAVAILABLE
+        return
+    with FakeMonitorServer() as server:
+        if failure == "malformed":
+            server.overrides["runtime_status"] = lambda query: {"error": "malformed"}
+        else:
+            server.overrides["runtime_status"] = lambda query: failure
+        started = time.monotonic()
+        view = _poller(server, timeout=0.3).poll_once()
+        assert time.monotonic() - started < 3
+    assert view.state in {STATE_UNAVAILABLE, STATE_DEGRADED}
+    message, color = jobs_message(view)
+    assert message.startswith("degraded") and color == "#FBBF24"
+
+
+def test_poller_reports_incompatible_protocol():
+    with FakeMonitorServer(FakeMonitorState(protocol=9)) as server:
+        view = _poller(server).poll_once()
+    assert view.state == STATE_INCOMPATIBLE and view.supported_protocol == 9
+
+
+def test_poller_survives_unexpected_internal_errors():
+    class Boom(MemoryCursorStore):
+        def load(self):
+            raise RuntimeError("boom")
+
+    with FakeMonitorServer() as server:
+        view = _poller(server, store=Boom()).poll_once()
+    assert view.state == STATE_DEGRADED and "RuntimeError" in view.reason
+
+
+def test_unconfigured_poller_starts_no_thread_and_reports_not_configured():
+    created = []
+    poller = ThalaJobsPoller(ThalaMonitorClient(None), thread_factory=lambda **kw: created.append(kw))
+    poller.start()
+    assert created == []
+    assert poller.latest().state == STATE_NOT_CONFIGURED
+
+
+def test_background_poll_never_blocks_latest_and_publishes_degraded():
+    with FakeMonitorServer() as server:
+        release = threading.Event()
+
+        def slow(query):
+            release.wait(5)
+            return "eof"
+
+        server.overrides["runtime_status"] = slow
+        updates: list = []
+        poller = _poller(server, timeout=2, interval=60)
+        poller.start(on_update=updates.append)
+        try:
+            started = time.monotonic()
+            view = poller.latest()  # 背景查詢卡住時，UI 取值仍立即返回
+            assert time.monotonic() - started < 0.1
+            assert view.state == STATE_PENDING
+            release.set()
+            deadline = time.monotonic() + 5
+            while not updates and time.monotonic() < deadline:
+                time.sleep(0.02)
+        finally:
+            poller.stop()
+    assert updates and updates[-1].state == STATE_UNAVAILABLE
+    assert poller.latest().state == STATE_UNAVAILABLE
+
+
+# -- cockpit 整合：UI 不因 thala 卡住而阻塞，也不當掉 ------------------------------------
+
+try:
+    from textual.app import App as _TextualApp
+
+    HAS_TEXTUAL = hasattr(_TextualApp, "run_test")
+except Exception:  # pragma: no cover
+    HAS_TEXTUAL = False
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class CockpitNonBlockingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cockpit_shows_pending_then_degraded_without_blocking_ui(self):
+        from paulshaclaw.cockpit.actions import LayoutActionService
+        from paulshaclaw.cockpit.app import CockpitApp
+        from paulshaclaw.cockpit.models import PaneRecord
+
+        pane = PaneRecord("%0", "main", "0", "cockpit", "python", 0, 0, 120, 40, True)
+        with FakeMonitorServer() as server:
+            release = threading.Event()
+
+            def slow(query):
+                release.wait(5)
+                return "eof"
+
+            server.overrides["runtime_status"] = slow
+            poller = _poller(server, timeout=3, interval=60)
+            app = CockpitApp.from_snapshot(
+                panes=(pane,),
+                cockpit_pane_id="%0",
+                cockpit_session_name="main",
+                jobs_by_pane={},
+                actions=LayoutActionService(),
+                jobs_poller=poller,
+            )
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                jobs = app.query_one("#global-jobs")
+                started = time.monotonic()
+                app._refresh_jobs_panel()  # thala 卡住時 UI 刷新仍立即完成
+                assert time.monotonic() - started < 0.2
+                assert "查詢中" in str(jobs.root.children[0].label)
+                release.set()
+                deadline = time.monotonic() + 5
+                while poller.latest().state == STATE_PENDING and time.monotonic() < deadline:
+                    await pilot.pause(0.05)
+                await pilot.pause(0.1)
+                assert poller.latest().state == STATE_UNAVAILABLE
+                assert str(jobs.border_subtitle) == "degraded"
+                assert "degraded" in str(jobs.root.children[0].label)
+            assert poller._thread is None  # on_unmount 停掉背景執行緒

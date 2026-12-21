@@ -251,3 +251,47 @@ def job_inspect(claim: str, job: str, attempt: int, *, stage: str, persona: str,
         "runtime": None,
         "results": [],
     }
+
+
+def jobs_view_from(
+    claims: list[dict[str, Any]],
+    queue: list[list[Any]] | None = None,
+    *,
+    details: dict | None = None,
+    runtime: dict[str, Any] | None = None,
+    now: float = 2_000,
+):
+    """以合成的 monitor 回覆建出 ``JobsView``（cockpit／bot 渲染測試用）。"""
+    from paulshaclaw.thala.monitor import DecisionItem, StatusSnapshot
+    from paulshaclaw.thala.view import build_jobs_view
+
+    snapshot = StatusSnapshot.parse({"claims": claims, "runtime": runtime or runtime_view(), "degraded": False})
+    items = tuple(item for item in map(DecisionItem.parse, queue or []) if item is not None)
+    return build_jobs_view(snapshot, items, details or {}, now=now)
+
+
+class StaticJobsPoller:
+    """cockpit 測試用：固定回傳一個 ``JobsView``，不起執行緒、不連 socket。"""
+
+    def __init__(self, view=None) -> None:
+        from paulshaclaw.thala.view import STATE_NOT_CONFIGURED, JobsView
+
+        self.view = view if view is not None else JobsView(state=STATE_NOT_CONFIGURED, reason="test")
+        self.started = 0
+        self.stopped = 0
+        self.on_update = None
+
+    def latest(self):
+        return self.view
+
+    def start(self, on_update=None) -> None:
+        self.started += 1
+        self.on_update = on_update
+
+    def stop(self, timeout: float = 1.0) -> None:
+        self.stopped += 1
+
+    def publish(self, view) -> None:
+        self.view = view
+        if self.on_update is not None:
+            self.on_update(view)

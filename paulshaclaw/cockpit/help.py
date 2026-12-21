@@ -51,7 +51,7 @@ class HelpModal(ModalScreen[None]):
                 "面板：",
                 "tab 切換 WORK／JOBS focus",
                 "WORK：↑↓ 選 pane，enter 或雙擊把選中的 pane 換到我面前",
-                "JOBS：↑↓ 移動節點，enter/space 展開或收合該群，",
+                "JOBS：↑↓ 移動節點，enter/space 展開或收合該 claim，",
                 "      滾輪或 PgUp/PgDn 捲動，j 收合/展開整個 JOBS 面板",
                 "",
                 "Keys:",
@@ -62,8 +62,9 @@ class HelpModal(ModalScreen[None]):
                 "banner 摘要（#249），不再逐列列出。",
                 "Enter 或雙擊把選中的 pane 換到我面前；上一次 swap 會在下一次",
                 "swap 前自動復原。",
-                "JOBS 是可捲動的樹：多 phase 群展開看細節，needs_human 的",
-                "detail 行含可直接複製執行的命令。",
+                "JOBS 以 claim 為中心，資料來自 thala monitor 的唯讀查詢（背景輪詢）；",
+                "展開看 job 的 stage／persona／agent_model 與 thala 給的原因。",
+                "m 顯示 thala 狀態摘要；t（舊 manager tick）已停用、不送任何請求。",
                 "active slot 不會用其他 session 的相同幾何來猜測。",
             ]
         )

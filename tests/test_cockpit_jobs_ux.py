@@ -2,12 +2,11 @@
 
 新版 JOBS（paulshaclaw/cockpit/jobs_panel.JobsPanel）是可 focus 的 Tree，
 取代舊的不可互動 Static——這裡驗證的是「操作起來對不對」，內容渲染的斷言
-在 tests/test_stage11_operator_cockpit.py 已覆蓋，不重複。
+在 tests/test_cockpit_thala_jobs.py 已覆蓋，不重複。
 """
 from __future__ import annotations
 
 import unittest
-from types import SimpleNamespace
 
 try:
     from textual.app import App as _TextualApp
@@ -19,6 +18,7 @@ except Exception:  # pragma: no cover - textual 未安裝時整檔跳過
 from paulshaclaw.cockpit.app import CockpitApp
 from paulshaclaw.cockpit.actions import LayoutActionService
 from paulshaclaw.cockpit.models import PaneRecord
+from thala_fake_monitor import StaticJobsPoller, claim_status, jobs_view_from
 
 
 def pane_record(
@@ -59,7 +59,8 @@ DEFAULT_PANES = (
 )
 
 
-def make_app(*, manager_status=None, panes=DEFAULT_PANES, **extra) -> CockpitApp:
+def make_app(*, jobs_view=None, panes=DEFAULT_PANES, **extra) -> CockpitApp:
+    view = jobs_view if jobs_view is not None else jobs_view_from([])
     app = CockpitApp.from_snapshot(
         panes=panes,
         cockpit_pane_id="%0",
@@ -67,45 +68,41 @@ def make_app(*, manager_status=None, panes=DEFAULT_PANES, **extra) -> CockpitApp
         jobs_by_pane={},
         actions=LayoutActionService(),
         pane_loader=lambda *, cockpit_pane_id: panes,
+        jobs_poller=StaticJobsPoller(view),
         **extra,
-    )
-    status = manager_status if manager_status is not None else {"degraded": False}
-    app.manager_client = SimpleNamespace(
-        read_status=lambda: status, submit_request=lambda *a, **k: None
     )
     return app
 
 
-def _ready_group_status(count: int) -> dict:
-    """`count` 個互不相干的 slice——各自成一群，state 皆為 routine 的 ready，
-    不會觸發 needs_human 排序或預設展開，方便單純驗證捲動/游標移動。"""
-    return {"ready": [f"routine-slice-{index}" for index in range(count)], "degraded": False}
+def _ready_group_status(count: int):
+    """`count` 個互不相干、沒有 job 的 claim——各自一個葉節點，方便單純驗證捲動/游標移動。"""
+    return jobs_view_from([claim_status(f"claim-routine-{index:02d}") for index in range(count)])
 
 
-def _multi_phase_status() -> dict:
-    """單一 workflow 的兩個 phase：收成一群、非 needs_human，預設應收合。"""
-    return {
-        "ready": [
-            {"slice_id": "wf-aaaaaaaaaa-subagent-build", "state": "ready"},
-            {"slice_id": "wf-aaaaaaaaaa-code-review", "state": "ready"},
+def _multi_phase_status():
+    """一個 claim 同時有執行中與等待啟動的 job：執行中的 claim 預設展開。"""
+    return jobs_view_from(
+        [
+            claim_status(
+                "claim-running",
+                running_jobs=[{"job": "job-1", "attempt": 1}],
+                pending_launch=[{"job": "job-2", "attempt": 1}],
+            )
+        ]
+    )
+
+
+def _needs_human_status():
+    """待主 agent 回答且帶 thala 原因字串：預設收合，展開後看得到原因行。"""
+    return jobs_view_from(
+        [
+            claim_status(
+                "claim-needs-answer",
+                rendered={"actions": ["candidate-worktree-dirty：需人工確認"], "action_attempts": [None]},
+            )
         ],
-        "degraded": False,
-    }
-
-
-def _needs_human_status() -> dict:
-    """單筆 needs_human 帶 reason/next_actions：預設應展開且 detail child 可見。"""
-    return {
-        "attention": [
-            {
-                "slice_id": "slice-needs-human",
-                "job_state": "exited",
-                "reason": "candidate-worktree-dirty",
-                "next_actions": ["retry-build"],
-            }
-        ],
-        "degraded": False,
-    }
+        [["claim-needs-answer", {"final_approval": "ship-1"}]],
+    )
 
 
 async def _tab_until(pilot, app, target_id: str, *, max_presses: int = 6) -> bool:
@@ -125,7 +122,7 @@ async def _tab_until(pilot, app, target_id: str, *, max_presses: int = 6) -> boo
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsFocusTests(unittest.IsolatedAsyncioTestCase):
     async def test_tab_cycles_focus_into_jobs_panel_and_back(self) -> None:
-        app = make_app(manager_status=_ready_group_status(3))
+        app = make_app(jobs_view=_ready_group_status(3))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             self.assertEqual(getattr(app.focused, "id", None), "work-list")
@@ -137,7 +134,7 @@ class JobsFocusTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(reached_work, "再 tab 下去應該會輪回 #work-list")
 
     async def test_click_on_jobs_panel_moves_focus(self) -> None:
-        app = make_app(manager_status=_ready_group_status(3))
+        app = make_app(jobs_view=_ready_group_status(3))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             self.assertEqual(getattr(app.focused, "id", None), "work-list")
@@ -151,7 +148,7 @@ class JobsFocusTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsKeyboardRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_down_in_jobs_panel_moves_tree_cursor_not_work_selection(self) -> None:
-        app = make_app(manager_status=_ready_group_status(5))
+        app = make_app(jobs_view=_ready_group_status(5))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
@@ -169,7 +166,7 @@ class JobsKeyboardRoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_down_in_work_list_still_moves_work_selection(self) -> None:
         """既有行為不回歸：WORK 有 focus 時 down 仍動 WORK 選擇。"""
-        app = make_app(manager_status=_ready_group_status(2))
+        app = make_app(jobs_view=_ready_group_status(2))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             self.assertEqual(getattr(app.focused, "id", None), "work-list")
@@ -183,17 +180,17 @@ class JobsKeyboardRoutingTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsExpandCollapseTests(unittest.IsolatedAsyncioTestCase):
-    async def test_enter_toggles_expand_on_multi_phase_group(self) -> None:
-        """#322 回溯：非 needs_human 的多 phase 群預設展開（契約：群層預設展開，
-        recent_done 除外）。三軸行已是葉、enter 不觸發群 toggle，需先 down 把游標
-        落回群節點，再按 enter 收／展開（Tree 原生 toggle）。"""
-        app = make_app(manager_status=_multi_phase_status())
+    async def test_enter_toggles_expand_on_running_claim(self) -> None:
+        """執行中的 claim 預設展開（job 子節點可見）；job 是葉、enter 不觸發 toggle，
+        需先 down 把游標落到 claim 節點，再按 enter 收／展開（Tree 原生 toggle）。"""
+        app = make_app(jobs_view=_multi_phase_status())
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
             (group_node,) = jobs.root.children
-            # 群層預設展開（让工作列可見）。
+            # 執行中的 claim 預設展開（job 子節點可見）。
             self.assertTrue(group_node.is_expanded)
+            self.assertEqual(len(group_node.children), 2)
 
             await _tab_until(pilot, app, "global-jobs")
             await pilot.pause()
@@ -209,14 +206,14 @@ class JobsExpandCollapseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(group_node.is_expanded)
 
     async def test_needs_human_group_defaults_collapsed_until_operator_expands(self) -> None:
-        app = make_app(manager_status=_needs_human_status())
+        app = make_app(jobs_view=_needs_human_status())
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
             (group_node,) = jobs.root.children
 
             self.assertFalse(group_node.is_expanded)
-            self.assertTrue(len(group_node.children) >= 1, "needs_human 群應該掛出 detail child")
+            self.assertTrue(len(group_node.children) >= 1, "待回答的 claim 應該掛出原因 child")
             await _tab_until(pilot, app, "global-jobs")
             await pilot.pause()
             await pilot.press("down")  # 游標從根落到群節點
@@ -232,8 +229,8 @@ class JobsExpandCollapseTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsScrollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_scrolling_past_max_height_advances_scroll_offset(self) -> None:
-        # max_height 展開態是 12：25 個各自成群的 slice 保證超過一頁，逼出橫/直向捲動。
-        app = make_app(manager_status=_ready_group_status(25))
+        # max_height 展開態是 12：25 個 claim 保證超過一頁，逼出直向捲動。
+        app = make_app(jobs_view=_ready_group_status(25))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")

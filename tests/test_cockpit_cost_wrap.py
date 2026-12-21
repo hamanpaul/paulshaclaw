@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from paulshaclaw.cockpit.app import CockpitApp
 from paulshaclaw.cost.models import CopilotAccountUsage, CostSnapshot, ProviderSnapshot, UsageWindow
+from thala_fake_monitor import StaticJobsPoller
 
 
 def snapshot():
@@ -24,9 +25,9 @@ def snapshot():
 class CostWrapTests(IsolatedAsyncioTestCase):
     async def check_widths(self, widths):
         app = CockpitApp.from_snapshot(panes=(), cockpit_pane_id='%0',
-            cockpit_session_name='test', jobs_by_pane={}, actions=None)
-        with patch('paulshaclaw.cockpit.cost_bar.read_snapshot', return_value=snapshot()), \
-             patch.object(app.manager_client, 'read_status', return_value={}):
+            cockpit_session_name='test', jobs_by_pane={}, actions=None,
+            jobs_poller=StaticJobsPoller())
+        with patch('paulshaclaw.cockpit.cost_bar.read_snapshot', return_value=snapshot()):
             async with app.run_test(size=(widths[0], 49)) as pilot:
                 for width in widths:
                     await pilot.resize_terminal(width, 49)
