@@ -3,6 +3,9 @@
 
 做法：用一支包裝 python（真 interpreter + sitecustomize 的 import 攔截器）跑各入口；
 攔截器讓舊套件「不存在」，並把任何嘗試記到檔案——測試同時斷言入口成功、嘗試為零。
+除了 --help 這類淺層入口，也在攔截器下實際走到啟動路徑：supervisor.run（launcher up
+與裸 psc）、cockpit 建出 app 並掛載（headless，連假 thala consumer socket）、start.sh
+主流程跑到 cockpit；子程序、tmux、systemctl 都是假的。每個 harness 都有對照案例。
 不連任何真實 socket、不碰 systemd、不起服務（只跑 --help／唯讀查詢／source-only）。
 """
 from __future__ import annotations
@@ -85,6 +88,7 @@ def _attempts(log: Path) -> list[str]:
 def test_blocker_really_hides_the_legacy_package(blocked_python, tmp_path):
     python, log, env = blocked_python
     completed = _run([str(python), "-c", f"import {LEGACY_PACKAGE}"], env, tmp_path)
+    _evidence("bare import", completed, log)
     assert completed.returncode != 0
     assert "ModuleNotFoundError" in completed.stderr
     assert _attempts(log) == [LEGACY_PACKAGE]
@@ -197,6 +201,346 @@ def test_start_sh_main_flow_has_no_orchestration_service_steps():
     main = src[src.index('if [[ "${1:-}" == "--source-only" ]]; then') :]
     for forbidden in ("systemctl --user enable", "install " + "service", "manager_daemon", LEGACY_PACKAGE):
         assert forbidden not in main
+
+
+# =============================================================================
+# 實際走到啟動路徑（審查 important #3）：在攔截器下真的跑 supervisor.run、裸 psc、
+# cockpit 建出 app 並掛載、start.sh 主流程；子程序、tmux、systemctl 一律是假的。
+# 每個 harness 都有對照案例：在同一條路徑插入一次舊套件 import，攔截器必須抓到。
+# =============================================================================
+
+_SUPERVISOR_HARNESS = r'''
+import json, os, subprocess, sys, time
+
+REAL_POPEN = subprocess.Popen
+spawned = []
+
+
+class FakeChild:
+    _next_pid = 60000
+
+    def __init__(self, argv):
+        FakeChild._next_pid += 1
+        self.pid = FakeChild._next_pid
+        self.argv = argv
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = -15
+
+    def kill(self):
+        self.returncode = -9
+
+
+def fake_popen(args, *a, **kw):
+    argv = [str(x) for x in (args if isinstance(args, (list, tuple)) else [args])]
+    if argv and argv[0] == sys.executable:
+        spawned.append(argv[1:])  # cost／dream／telegram／cockpit：記下、不真的起
+        return FakeChild(argv)
+    return REAL_POPEN(args, *a, **kw)  # 例如假 tmux、假 systemctl
+
+
+subprocess.Popen = fake_popen
+time.sleep = lambda *_a, **_k: None
+
+if os.environ.get("X4_CONTROL") == "1":
+    from paulshaclaw.launcher import supervisor as _sup
+
+    _orig = _sup.Supervisor.start_dream
+
+    def _start_dream_with_legacy(self):
+        import paulsha_cortex.cli  # 對照：模擬舊流程在啟動途中 import 舊治理平面
+        return _orig(self)
+
+    _sup.Supervisor.start_dream = _start_dream_with_legacy
+
+entry = sys.argv[1]
+if entry == "launcher-up":
+    from paulshaclaw.launcher.cli import main
+    rc = main(["up"])
+elif entry == "psc-bare":
+    from paulshaclaw.cli import main
+    rc = main([])
+else:
+    raise SystemExit(f"unknown entry {entry}")
+print("X4-RESULT " + json.dumps({"rc": rc, "spawned": spawned}, ensure_ascii=False))
+'''
+
+_COCKPIT_HARNESS = r'''
+import json, os, sys, time
+
+from paulshaclaw.cockpit import app as app_mod
+
+seen = {}
+_orig_run = app_mod.CockpitApp.run
+
+
+async def _autopilot(pilot):
+    app = pilot.app
+    await pilot.pause()
+    jobs = app.query_one("#global-jobs")
+    deadline = time.monotonic() + 8
+    while "查詢中" in str(jobs.border_subtitle) and time.monotonic() < deadline:
+        await pilot.pause(0.1)
+    seen["subtitle"] = str(jobs.border_subtitle)
+    seen["title"] = str(jobs.border_title)
+    seen["jobs"] = [str(node.label) for node in jobs.root.children]
+    seen["work_rows"] = len(app.query_one("#work-list").children)
+    if os.environ.get("X4_CONTROL") == "1":
+        import paulsha_cortex.control.client  # 對照：模擬舊 cockpit 掛載時 import 舊治理平面
+    await pilot.press("t")  # 已停用的 manager tick：只提示、不送請求
+    await pilot.pause()
+    seen["mounted"] = True
+    app.exit()
+
+
+def _headless_run(self, **_kwargs):
+    result = _orig_run(self, headless=True, size=(120, 40), auto_pilot=_autopilot)
+    seen["return_code"] = self.return_code
+    seen["poller_running"] = self.jobs_poller.running if hasattr(self.jobs_poller, "running") else None
+    return result
+
+
+app_mod.CockpitApp.run = _headless_run
+from paulshaclaw.cockpit.__main__ import main
+
+rc = main(sys.argv[1:])
+print("X4-COCKPIT " + json.dumps({"rc": rc, **seen}, ensure_ascii=False))
+sys.exit(rc or (seen.get("return_code") or 0))
+'''
+
+_FAKE_PANE_LINE = "%%0\\tx4\\t0\\tcockpit\\tpython\\t0\\t0\\t120\\t40\\t1\\t\\t/tmp\\tx4host"
+
+
+def _write_exe(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+@pytest.fixture()
+def stub_host(blocked_python, tmp_path):
+    """假 tmux／systemctl／pipx／cortex／sleep 放在 PATH 最前面；HOME、lock、cursor 都在暫存目錄。
+
+    takeover 會 `systemctl --user stop <operator>-cost.service`：一定要打到假的，且
+    instance 名是隨機的測試名，就算漏網也不會碰到主機上真的單元。
+    """
+    python, log, env = blocked_python
+    fakebin = tmp_path / "fakebin"
+    calls = tmp_path / "calls.log"
+    for name in ("systemctl", "pipx", "cortex", "hippo-never"):
+        _write_exe(fakebin / name, f"#!/usr/bin/env bash\nprintf '{name} %s\\n' \"$*\" >> \"$CALL_LOG\"\nexit 0\n")
+    _write_exe(
+        fakebin / "tmux",
+        "#!/usr/bin/env bash\n"
+        "printf 'tmux %s\\n' \"$*\" >> \"$CALL_LOG\"\n"
+        f"if [[ \"${{1:-}}\" == list-panes ]]; then printf '{_FAKE_PANE_LINE}\\n'; fi\n"
+        "exit 0\n",
+    )
+    _write_exe(fakebin / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    harness_dir = tmp_path / "harness"
+    harness_dir.mkdir()
+    (harness_dir / "x4_supervisor.py").write_text(_SUPERVISOR_HARNESS, encoding="utf-8")
+    (harness_dir / "x4_cockpit.py").write_text(_COCKPIT_HARNESS, encoding="utf-8")
+    env = {
+        key: value
+        for key, value in env.items()
+        if not key.startswith(("PSC_TELEGRAM", "PSC_STAGE1", "XDG_RUNTIME_DIR"))
+    }
+    env.update(
+        {
+            "PATH": f"{fakebin}:/usr/bin:/bin",
+            "HOME": str(home),
+            "CALL_LOG": str(calls),
+            "PSC_START_LOCK": str(tmp_path / "start.lock"),
+            "PSC_OPERATOR_INSTANCE": f"x4test{os.getpid()}",
+            "PSC_DREAM_DISABLED": "1",
+            "TMUX_PANE": "%0",
+        }
+    )
+    return python, log, env, fakebin, calls, harness_dir
+
+
+def _calls(calls: Path) -> list[str]:
+    return calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+
+
+def _assert_no_orchestration_side_effects(calls: Path, instance: str) -> None:
+    for line in _calls(calls):
+        assert "cortex" not in line, line
+        assert not line.startswith("pipx"), line
+        if line.startswith("systemctl"):
+            # 只允許接管時停「操作面」自己的單元（隨機測試 instance），不得 enable／install。
+            assert line.startswith(f"systemctl --user stop {instance}-"), line
+
+
+def _evidence(label: str, completed: subprocess.CompletedProcess[str], log: Path) -> None:
+    """對照案例的證據（pytest -rP 可見）：結束碼、攔截紀錄、stderr 最後一行。"""
+    tail = (completed.stderr.strip().splitlines() or [""])[-1]
+    print(f"[X4 control] {label}: rc={completed.returncode} attempts={_attempts(log)} stderr_tail={tail!r}")
+
+
+def _json_line(stdout: str, marker: str) -> dict:
+    for line in stdout.splitlines():
+        if line.startswith(marker + " "):
+            return json.loads(line[len(marker) + 1 :])
+    raise AssertionError(f"沒有 {marker} 輸出：{stdout!r}")
+
+
+@pytest.mark.parametrize("entry", ["launcher-up", "psc-bare"])
+def test_supervisor_run_reaches_cockpit_without_legacy_package(stub_host, tmp_path, entry):
+    python, log, env, _fakebin, calls, harness = stub_host
+    env = {**env, "TMUX": "/tmp/x4-fake-tmux,1,0"}  # 走 stage8 footer 與 cost loop（都打到假 tmux／假子程序）
+    completed = _run([str(python), str(harness / "x4_supervisor.py"), entry], env, tmp_path)
+    assert completed.returncode == 0, completed.stderr
+    result = _json_line(completed.stdout, "X4-RESULT")
+    assert result["rc"] == 0
+    spawned = [" ".join(argv) for argv in result["spawned"]]
+    assert spawned == [
+        "-m paulshaclaw.launcher.services cost",
+        "-m paulshaclaw.launcher.services dream",
+        "-m paulshaclaw.cockpit --cockpit-pane %0",
+    ]
+    assert _attempts(log) == []
+    _assert_no_orchestration_side_effects(calls, env["PSC_OPERATOR_INSTANCE"])
+    assert any(line.startswith("tmux set-option") for line in _calls(calls))  # footer 真的走過
+
+
+def test_supervisor_harness_control_catches_legacy_import(stub_host, tmp_path):
+    """對照：同一條 run 路徑若 import 舊套件，攔截器必須抓到、入口必須失敗。"""
+    python, log, env, _fakebin, _calls_log, harness = stub_host
+    completed = _run([str(python), str(harness / "x4_supervisor.py"), "launcher-up"], {**env, "X4_CONTROL": "1"}, tmp_path)
+    _evidence("supervisor.run", completed, log)
+    assert completed.returncode != 0
+    assert "X4-RESULT" not in completed.stdout
+    assert "ModuleNotFoundError" in completed.stderr
+    assert _attempts(log) and all(name.startswith(LEGACY_PACKAGE) for name in _attempts(log))
+
+
+def _cockpit_server():
+    from thala_fake_monitor import FakeMonitorServer, FakeMonitorState, claim_status, runtime_view
+
+    state = FakeMonitorState(
+        runtime=runtime_view(open_claims=1),
+        claims=[claim_status("claim-x4", running_jobs=[{"job": "job-1", "attempt": 1}])],
+    )
+    return FakeMonitorServer(state)
+
+
+def test_cockpit_entry_builds_and_mounts_app_with_thala_data(stub_host, tmp_path):
+    python, log, env, _fakebin, calls, harness = stub_host
+    with _cockpit_server() as server:
+        env = {**env, "PSC_THALA_CONSUMER_SOCKET": server.path}
+        completed = _run([str(python), str(harness / "x4_cockpit.py"), "--cockpit-pane", "%0"], env, tmp_path)
+        queries = {query["query"] for query in server.queries()}
+    assert completed.returncode == 0, completed.stderr
+    result = _json_line(completed.stdout, "X4-COCKPIT")
+    assert result["mounted"] is True and result["return_code"] in (0, None)
+    assert result["title"] == "JOBS · 1 open · 1 執行中"
+    assert any("claim-x4" in label for label in result["jobs"])
+    assert result["poller_running"] is False  # unmount 後背景執行緒已結束
+    assert queries <= {"runtime_status", "status", "decision_queue", "events", "inspect"}
+    assert _attempts(log) == []
+    _assert_no_orchestration_side_effects(calls, env["PSC_OPERATOR_INSTANCE"])
+    assert any(line.startswith("tmux list-panes") for line in _calls(calls))
+
+
+def test_cockpit_harness_control_catches_legacy_import(stub_host, tmp_path):
+    python, log, env, _fakebin, _calls_log, harness = stub_host
+    completed = _run(
+        [str(python), str(harness / "x4_cockpit.py"), "--cockpit-pane", "%0"], {**env, "X4_CONTROL": "1"}, tmp_path
+    )
+    _evidence("cockpit mount", completed, log)
+    # import 失敗：Textual 把 autopilot 的例外拋出 app.run，入口以非零結束、沒有走完掛載流程。
+    assert completed.returncode != 0, completed.stdout
+    assert '"mounted": true' not in completed.stdout
+    assert "ModuleNotFoundError" in completed.stderr + completed.stdout
+    assert _attempts(log) and all(name.startswith(LEGACY_PACKAGE) for name in _attempts(log))
+
+
+def _fake_operator_python(stub_host) -> Path:
+    """start.sh 的 PY：探測與 lock 模組交給真 interpreter（攔截器下）；cockpit 交給 headless harness。"""
+    python, _log, _env, fakebin, _calls, harness = stub_host
+    return _write_exe(
+        fakebin.parent / "operator-python" / "python",
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\n' \"$*\" >> \"$PY_LOG\"\n"
+        "if [[ \"${1:-}\" == -m && \"${2:-}\" == paulshaclaw.cockpit ]]; then\n"
+        "  shift 2\n"
+        f"  exec \"{python}\" \"{harness / 'x4_cockpit.py'}\" \"$@\"\n"
+        "fi\n"
+        f"exec \"{python}\" \"$@\"\n",
+    )
+
+
+def _run_start_sh(start_sh: Path, stub_host, tmp_path, *, socket: str | None = None):
+    _python, _log, env, _fakebin, _calls, _harness = stub_host
+    py = _fake_operator_python(stub_host)
+    py_log = tmp_path / "py.log"
+    env = {**env, "PSC_PYTHON": str(py), "PY_LOG": str(py_log)}
+    env.pop("PYTHONPATH", None)
+    if socket:
+        env["PSC_THALA_CONSUMER_SOCKET"] = socket
+    completed = subprocess.run(
+        ["/usr/bin/bash", str(start_sh)],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    lines = py_log.read_text(encoding="utf-8").splitlines() if py_log.exists() else []
+    return completed, lines, env
+
+
+def test_start_sh_main_flow_runs_to_cockpit_without_installing_or_starting_legacy(stub_host, tmp_path):
+    _python, log, _env, _fakebin, calls, _harness = stub_host
+    with _cockpit_server() as server:
+        completed, py_calls, env = _run_start_sh(REPO_ROOT / "scripts" / "start.sh", stub_host, tmp_path, socket=server.path)
+    print(f"[X4] start.sh: rc={completed.returncode} attempts={_attempts(log)} py_calls={[c.split(chr(10))[0][:60] for c in py_calls]} host_calls={_calls(calls)}")
+    assert completed.returncode == 0, completed.stderr
+    joined = "\n".join(py_calls)
+    assert "-m paulshaclaw.launcher.lock takeover" in joined  # 走過 runtime 解析與接管
+    assert "-m paulshaclaw.cockpit --cockpit-pane %0" in joined  # 走到最後的 cockpit
+    assert LEGACY_PACKAGE not in joined and "install service" not in joined and "manager_daemon" not in joined
+    result = _json_line(completed.stdout, "X4-COCKPIT")
+    assert result["mounted"] is True and "claim-x4" in " ".join(result["jobs"])
+    assert _attempts(log) == []
+    _assert_no_orchestration_side_effects(calls, env["PSC_OPERATOR_INSTANCE"])
+
+
+def test_start_sh_harness_control_catches_pre_m6_runtime_probe(stub_host, tmp_path):
+    """對照：把 M6 前的 operator 探測（會 import 舊套件）放回 start.sh 副本，harness 必須抓到。"""
+    _python, log, _env, _fakebin, _calls, _harness = stub_host
+    repo = tmp_path / "pre-m6-repo"
+    (repo / "scripts").mkdir(parents=True)
+    src = (REPO_ROOT / "scripts" / "start.sh").read_text(encoding="utf-8")
+    probe = "local probe=$'import paulshaclaw.cost.config"
+    assert probe in src
+    (repo / "scripts" / "start.sh").write_text(
+        src.replace(probe, f"local probe=$'import {LEGACY_PACKAGE}.cli\\nimport paulshaclaw.cost.config"),
+        encoding="utf-8",
+    )
+    for name in ("service-cost.sh", "service-dream.sh", "service-bot.sh"):
+        (repo / "scripts" / name).symlink_to(REPO_ROOT / "scripts" / name)
+    completed, py_calls, _env = _run_start_sh(repo / "scripts" / "start.sh", stub_host, tmp_path)
+    _evidence("start.sh (pre-M6 probe)", completed, log)
+    assert completed.returncode != 0
+    assert not any(line.startswith("-m paulshaclaw.cockpit") for line in py_calls)  # 沒走到 cockpit
+    assert f"{LEGACY_PACKAGE}.cli" in _attempts(log) or LEGACY_PACKAGE in _attempts(log)
 
 
 def test_cutover_script_is_retired_without_side_effects(tmp_path):
