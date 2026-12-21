@@ -202,6 +202,18 @@ class ThalaConsumer:
         queue = session.decision_queue()
         self.handler.apply_snapshot(snapshot, queue)
         self.store.save(CursorState(start, identity.db_identity, identity.runtime_instance_id))
+        if not identity.complete:
+            # 身分缺失：下一輪無法確認是同一個 DB，必定再重查 authority；事件只是提示，
+            # 不在每輪重播整段保留期的事件。
+            return SyncResult(
+                mode="resync",
+                reason=reason,
+                cursor=start,
+                events=0,
+                identity=identity,
+                snapshot=snapshot,
+                queue=queue,
+            )
         try:
             cursor, count = self._replay(session, start, identity)
         except CursorExpired as expired:

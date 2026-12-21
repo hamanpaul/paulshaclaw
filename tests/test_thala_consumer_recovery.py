@@ -196,10 +196,12 @@ def test_scenario3_identity_change_invalidates_cursor_and_never_queries_new_db_w
         afters = [after for after, _ in _events_queries(server)]
     assert result.mode == "resync" and result.reason == reason
     assert 50 not in afters, "不得拿舊 DB 的 cursor 去查新 DB"
-    assert afters[0] == 0  # 接續點由新 DB 決定
+    assert afters[0] == 0  # 接續點由新 DB 決定（events(0, 0) 只驗 retention）
     assert handler.snapshots == 1 and handler.snapshot_claims == ("claim-new",)
     saved = CursorStore(path).load()
-    assert saved.cursor == 60
+    # 身分改變：從新 DB 的接續點重播；身分缺失：每輪都重查 authority，不重播整段事件。
+    assert saved.cursor == (60 if reason == "identity_changed" else 0)
+    assert len(handler.effects) == (60 if reason == "identity_changed" else 0)
     assert saved.db_identity == runtime.get("db_identity")
     assert saved.runtime_instance_id == runtime.get("runtime_instance_id")
 
@@ -271,3 +273,18 @@ def test_scenario4_crash_after_processing_before_saving_replays_with_same_result
     assert crashed.state() == reference.state()
     assert crashed.applied.count("evt-0002") == 2
     assert CursorStore(path).load().cursor == 3
+
+
+def test_identity_missing_requeries_authority_every_sync_without_using_cursor(tmp_path):
+    state = FakeMonitorState(runtime=runtime_view(db_identity=None), claims=[claim_status("claim-a")])
+    for _ in range(5):
+        state.add_notification()
+    path = tmp_path / "cursor.json"
+    handler = RecordingHandler()
+    with FakeMonitorServer(state) as server:
+        first = _sync(server, ThalaConsumer(CursorStore(path), handler))
+        second = _sync(server, ThalaConsumer(CursorStore(path), handler))
+        statuses = len(server.queries("status"))
+    assert (first.reason, second.reason) == ("no_cursor", "identity_missing")
+    assert handler.snapshots == 2 and statuses == 2
+    assert handler.applied == []  # 無法確認身分：不重播保留期事件，只靠 authority
