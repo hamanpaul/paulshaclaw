@@ -7,7 +7,7 @@
 
 本模組掛在 bot listener 既有的 polling 迴圈上：每輪檢查各 pane 佇列年齡，超過
 門檻就主動推一則告警到已綁定的 Telegram chat。刻意不新增常駐進程，也不碰
-operator shell / cortex 治理面邊界。
+operator shell 與編排平面（Thala）的邊界。
 
 設計取捨：
 - **門檻預設 600 秒（10 分鐘）**：積壓超過 10 分鐘代表 agent 確實卡住、不是單純
