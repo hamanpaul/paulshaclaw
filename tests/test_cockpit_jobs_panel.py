@@ -15,7 +15,7 @@ except Exception:  # pragma: no cover - textual not installed
     ComposeResult = None  # type: ignore
     HAS_TEXTUAL = False
 
-from paulshaclaw.cockpit.jobs_panel import JobsPanel, status_style
+from paulshaclaw.cockpit.jobs_panel import JobsPanel, _display_width, status_style
 from paulshaclaw.cockpit.thala_jobs import build_claim_nodes
 from thala_fake_monitor import claim_status, jobs_view_from
 
@@ -133,6 +133,35 @@ class JobsPanelWidgetTests(unittest.IsolatedAsyncioTestCase):
             self._show(panel, _view())
             await pilot.pause()
             self.assertIs(before, panel.root.children[0])
+
+    async def test_resize_rebuilds_from_cached_builder_with_new_width(self):
+        """on_resize 以快取的 builder 依新寬度重建（不等下一輪 thala 輪詢）。"""
+        app = self._HostApp()
+        widths: list[int] = []
+        view = _view()
+
+        def builder(width: int):
+            widths.append(width)
+            return build_claim_nodes(view, width)
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            panel = app.query_one("#global-jobs", JobsPanel)
+            panel.set_nodes(builder)
+            await pilot.pause()
+            before = len(widths)
+            await pilot.resize_terminal(70, 40)
+            await pilot.pause()
+            self.assertGreater(len(widths), before)
+            self.assertLess(widths[-1], widths[0])
+            label = str(panel.root.children[0].label)
+            # 主列（加上 Tree 的兩欄展開箭頭）不超過新寬度。
+            self.assertLessEqual(_display_width(label) + 2, widths[-1])
+            panel.set_message("degraded", "#FBBF24")
+            await pilot.pause()
+            calls = len(widths)
+            await pilot.resize_terminal(90, 40)
+            await pilot.pause()
+            self.assertEqual(len(widths), calls)  # 顯示訊息後不再用舊 builder 重建
 
 
 if __name__ == "__main__":  # pragma: no cover

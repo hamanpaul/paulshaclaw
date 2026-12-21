@@ -5,6 +5,11 @@
   persona、agent_model（thala 沒給或 inspect 不到時顯示 ``--``）。
 - 多標記同時成立、互不覆蓋；原因只原樣顯示 thala 的中文字串。
 - 每個 claim 顯示推導時間（freshness）；已結案的 claim 沉底、預設收合。
+
+主列寬度預算（不變式：主列含 Tree 展開箭頭不超過給定寬度）：
+glyph → claim 欄（全批同寬以對齊）→ freshness（優先保留）→ 標記（放不下的收成
+「+N」）→ project／branch／issue（從尾端丟）。葉節點補兩格與展開箭頭同寬，
+所以有無子節點的主列 glyph 與 claim 欄都在同一欄起點。
 """
 from __future__ import annotations
 
@@ -57,7 +62,14 @@ _MARK_COLORS: dict[str, str] = {
 }
 
 _CLAIM_COL_MIN = 12
-_CLAIM_COL_MAX = 32
+#: Tree 的展開箭頭（「▶ 」）佔兩欄；葉節點以同寬空白補齊（_ROW_ALIGN）。
+_ARROW_WIDTH = 2
+_ROW_ALIGN = " " * _ARROW_WIDTH
+_GLYPH = "• "
+#: 每深一層，Tree 的 guide 縮排兩欄（JobsPanel.guide_depth）。
+_GUIDE_WIDTH = 2
+_CLAIM_MIN_WHEN_TIGHT = 4
+_SEPARATOR = " · "
 
 
 def claim_color(claim: ClaimView) -> str:
@@ -105,30 +117,74 @@ def _claim_children(claim: ClaimView) -> tuple[JobsNodeSpec, ...]:
     return tuple(children)
 
 
-def _claim_spec(claim: ClaimView, claim_col: int, trailer_budget: int) -> JobsNodeSpec:
-    children = _claim_children(claim)
+def _fit_marks(marks: list[str], budget: int) -> list[str]:
+    """標記依序放入預算；放不下的收成「+N」（N＝被收合的標記數）。全放不下回空。"""
+    total = len(marks)
+    for shown in range(total, -1, -1):
+        tokens = [f"[{mark}] " for mark in marks[:shown]]
+        hidden = total - shown
+        if hidden:
+            tokens.append(f"+{hidden} ")
+        if sum(_display_width(token) for token in tokens) <= budget:
+            return tokens
+    return []
+
+
+def _truncate(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if _display_width(text) <= width:
+        return text
+    return _ellipsize_middle(text, width) if width >= 3 else text[:width]
+
+
+def _main_row_segments(
+    claim: ClaimView, claim_col: int, rest_width: int
+) -> tuple[tuple[str, str], ...]:
+    """主列（不含展開箭頭／補齊空白）的片段；總顯示寬度不超過 ``rest_width``。"""
     marks = list(claim.marks)
     if claim.closed:
         marks.insert(0, claim.closure_label)
-    mark_segments: list[tuple[str, str]] = []
-    for mark in marks:
-        mark_segments.append((f"[{mark}] ", _MARK_COLORS.get(mark, _FINISHED if claim.closed else _NEUTRAL)))
-    trailer = _fit_trailer(
+    avail = rest_width - _display_width(_GLYPH)
+    claim_text = _pad_display(_ellipsize_middle(claim.claim, claim_col), claim_col) + " "
+    if _display_width(claim_text) > avail:
+        claim_text = _truncate(claim.claim, max(avail - 1, 0)) + " "
+    avail -= _display_width(claim_text)
+    # freshness 最優先（#393 要求顯示推導時間），預算不夠才截短。
+    freshness = _truncate(claim.freshness, avail)
+    avail -= _display_width(freshness)
+    tokens = _fit_marks(marks, avail)
+    avail -= sum(_display_width(token) for token in tokens)
+    ident = _fit_trailer(
         (
-            claim.project,
+            claim.project if claim.project != MISSING else "",
             claim.target_branch if claim.target_branch != MISSING else "",
             claim.issue if claim.issue != MISSING else "",
-            claim.freshness,
         ),
-        max(trailer_budget - sum(_display_width(text) for text, _ in mark_segments), 8),
+        avail - _display_width(_SEPARATOR),
     )
-    align = "" if children else "  "
-    segments = (
-        (f"{align}• ", claim_color(claim)),
-        (f"{_pad_display(_ellipsize_middle(claim.claim, claim_col), claim_col)} ", "bold" if claim.needs_attention else ""),
+    trailer = f"{ident}{_SEPARATOR}{freshness}" if ident else freshness
+    mark_segments = []
+    for token in tokens:
+        mark = token[1:-2] if token.startswith("[") else ""
+        default = _FINISHED if claim.closed else _NEUTRAL
+        mark_segments.append((token, _MARK_COLORS.get(mark, default)))
+    return (
+        (_GLYPH, claim_color(claim)),
+        (claim_text, "bold" if claim.needs_attention else ""),
         *mark_segments,
         (trailer, ""),
     )
+
+
+def _claim_spec(claim: ClaimView, claim_col: int, width: int, depth: int = 1) -> JobsNodeSpec:
+    children = _claim_children(claim)
+    rest_width = width - _GUIDE_WIDTH * (depth - 1) - _ARROW_WIDTH
+    segments = list(_main_row_segments(claim, claim_col, rest_width))
+    if not children:
+        # 葉節點沒有展開箭頭：補兩格，讓 glyph／claim 欄與有子節點的列同一欄起點。
+        text, color = segments[0]
+        segments[0] = (_ROW_ALIGN + text, color)
     return JobsNodeSpec(
         key=claim.claim,
         segments=tuple(segments),
@@ -139,20 +195,33 @@ def _claim_spec(claim: ClaimView, claim_col: int, trailer_budget: int) -> JobsNo
     )
 
 
+def _claim_column(claims: tuple[ClaimView, ...], width: int) -> int:
+    """全批共用的 claim 欄寬：寬面板放得下全名；窄面板先讓出 freshness 的位置。"""
+    if not claims:
+        return _CLAIM_COL_MIN
+    natural = max(_display_width(claim.claim) for claim in claims)
+    fresh = max(_display_width(claim.freshness) for claim in claims)
+    rest = width - _ARROW_WIDTH - _display_width(_GLYPH) - 1
+    column = min(natural, max(_CLAIM_COL_MIN, rest // 2))
+    return max(min(column, rest - fresh), min(natural, _CLAIM_MIN_WHEN_TIGHT))
+
+
 def build_claim_nodes(view: JobsView, width: int) -> tuple[JobsNodeSpec, ...]:
-    """``JobsView`` → Tree 節點；未結案在前，已結案收成一個預設收合的群。"""
-    claims = view.claims
-    natural = max((_display_width(claim.claim) for claim in claims), default=_CLAIM_COL_MIN)
-    claim_col = max(_CLAIM_COL_MIN, min(natural, _CLAIM_COL_MAX, max(width // 3, _CLAIM_COL_MIN)))
-    trailer_budget = max(width - claim_col - 6, 16)
-    specs = [_claim_spec(claim, claim_col, trailer_budget) for claim in view.open_claims]
+    """``JobsView`` → Tree 節點；未結案在前，已結案收成一個預設收合的群。
+
+    ``width`` 是面板可寫入的顯示寬度；每個主列（含展開箭頭與 guide 縮排）都不超過它。
+    """
+    open_claims = view.open_claims
     closed = view.closed_claims
+    specs = [_claim_spec(claim, _claim_column(open_claims, width), width) for claim in open_claims]
     if closed:
+        closed_col = _claim_column(closed, width - _GUIDE_WIDTH)
+        label = _truncate(f"已結案（status 內）{len(closed)} 件", width - _ARROW_WIDTH - _display_width(_GLYPH))
         specs.append(
             JobsNodeSpec(
                 key="__closed__",
-                segments=((f"• 已結案（status 內）{len(closed)} 件", _FINISHED),),
-                children=tuple(_claim_spec(claim, claim_col, trailer_budget) for claim in closed),
+                segments=((_GLYPH, _FINISHED), (label, _FINISHED)),
+                children=tuple(_claim_spec(claim, closed_col, width, depth=2) for claim in closed),
                 expand=False,
             )
         )

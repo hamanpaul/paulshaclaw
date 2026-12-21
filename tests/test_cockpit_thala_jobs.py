@@ -109,10 +109,13 @@ def test_multiple_marks_hold_simultaneously_without_overriding():
     )
     refusals = [job for job in claim.jobs if job.role == "refused"]
     assert [(job.ref.attempt, job.current) for job in refusals] == [(3, True), (1, False)]
-    text = _text(build_claim_nodes(view, 100)[0])
+    text = _text(build_claim_nodes(view, 200)[0])
     for mark in claim.marks:
         assert f"[{mark}]" in text
     assert "啟動受阻（歷史 attempt）" in text
+    # 窄一點時放不下的標記收成「+N」，freshness 仍在。
+    narrow = "".join(t for t, _ in build_claim_nodes(view, 100)[0].segments)
+    assert "+2" in narrow and "推導" in narrow
 
 
 def test_historical_refusal_only_is_marked_history_not_current():
@@ -413,3 +416,150 @@ class CockpitNonBlockingTests(unittest.IsolatedAsyncioTestCase):
                 assert str(jobs.border_subtitle) == "degraded"
                 assert "degraded" in str(jobs.root.children[0].label)
             assert poller._thread is None  # on_unmount 停掉背景執行緒
+
+
+# -- 主列寬度不變式（審查 important #2）與節點 key ------------------------------------
+
+from paulshaclaw.cockpit.jobs_panel import _display_width  # noqa: E402
+
+_ARROW = 2
+_GUIDE = 2
+
+
+def _main_rows(specs, depth=1):
+    """(主列顯示寬度含箭頭／guide, 主列文字, spec, depth)；只走 claim 列與已結案群裡的 claim 列。"""
+    for spec in specs:
+        text = "".join(t for t, _ in spec.segments)
+        width = _GUIDE * (depth - 1) + (_ARROW if spec.children else 0) + _display_width(text)
+        yield width, text, spec, depth
+        if spec.key == "__closed__":
+            yield from _main_rows(spec.children, depth + 1)
+
+
+def _crowded_view(now=1_090):
+    nine_marks = claim_status(
+        "claim-with-a-rather-long-identifier-0001",
+        repo="owner/sample-repo-with-long-name",
+        target_branch="feature/393-thala-jobs-claim-centric-panel",
+        issue="owner/sample-repo-with-long-name#393",
+        derived_unix=1_000,
+        running_jobs=[{"job": "job-1", "attempt": 1}],
+        pending_launch=[{"job": "job-2", "attempt": 3}],
+        launch_refusals=[
+            [{"job": "job-2", "attempt": 3}, ["reservation_invalid"]],
+            [{"job": "job-2", "attempt": 1}, ["job_not_current"]],
+        ],
+        pending_answers=1,
+        view_stale=True,
+        rendered={
+            "actions": ["x"],
+            "blocked_reasons": [{"retry_exhausted": "build"}],
+            "projection_errors": [{"code": "facts_unavailable", "job": None, "cause_code": None, "detail": "d"}],
+        },
+    )
+    branch_only = claim_status(
+        "claim-b",
+        target_branch="feature/1-very-long-branch-name-that-eats-the-row",
+        repo="owner/repo-b",
+        issue="owner/repo-b#1",
+        derived_unix=1_000,
+    )
+    closed = claim_status(
+        "claim-closed-with-long-id-0002",
+        closure={"reject": {"reason": "r", "decided_by": "cancel-1"}},
+        target_branch="feature/2-closed",
+        derived_unix=1_000,
+    )
+    return jobs_view_from(
+        [nine_marks, branch_only, closed],
+        [["claim-with-a-rather-long-identifier-0001", {"resolve_blocked": {"retry_exhausted": "build"}}]],
+        now=now,
+    )
+
+
+def test_crowded_fixture_really_has_nine_marks():
+    view = _crowded_view()
+    assert len(view.claims[0].marks) == 9
+
+
+@pytest.mark.parametrize("width", [24, 40, 60, 88, 120, 200])
+def test_main_rows_never_exceed_width_and_keep_freshness(width):
+    specs = build_claim_nodes(_crowded_view(), width)
+    rows = list(_main_rows(specs))
+    assert len(rows) == 4  # 兩個 open claim、已結案群頭、群內一個 claim
+    for row_width, text, spec, depth in rows:
+        assert row_width <= width, (width, depth, text)
+        if spec.key != "__closed__" and width >= 40:
+            assert "推導 1m前" in text, (width, text)
+
+
+def test_overflowing_marks_collapse_into_plus_n():
+    specs = build_claim_nodes(_crowded_view(), 60)
+    text = "".join(t for t, _ in specs[0].segments)
+    assert "+" in text
+    shown = text.count("[")
+    hidden = int(text.split("+")[1].split()[0])
+    assert shown + hidden == 9
+
+
+def test_branch_does_not_push_out_freshness_at_88():
+    specs = build_claim_nodes(_crowded_view(), 88)
+    text = "".join(t for t, _ in specs[1].segments)
+    assert "claim-b" in text and "推導 1m前" in text
+
+
+def test_wide_panel_has_no_ellipsis():
+    specs = build_claim_nodes(_crowded_view(), 400)
+    for _, text, _, _ in _main_rows(specs):
+        assert "…" not in text and "+" not in text.split("推導")[0].replace("+N", ""), text
+    assert "feature/393-thala-jobs-claim-centric-panel" in "".join(t for t, _ in specs[0].segments)
+
+
+@pytest.mark.parametrize("width", [40, 88, 200])
+def test_expand_arrow_does_not_shift_alignment(width):
+    """有子節點（Tree 加 2 欄箭頭）與沒子節點（補 2 格）的主列：glyph 與標記同欄起點。"""
+    view = jobs_view_from(
+        [
+            claim_status("claim-run", running_jobs=[{"job": "job-1", "attempt": 1}]),
+            claim_status("claim-leaf"),
+            claim_status("claim-longer-identifier", rendered={"actions": ["r"]}),
+        ]
+    )
+    specs = build_claim_nodes(view, width)
+    glyph_cols, trailer_cols = set(), set()
+    for spec in specs:
+        arrow = _ARROW if spec.children else 0
+        first = spec.segments[0][0]
+        glyph_cols.add(arrow + _display_width(first) - _display_width(first.lstrip()))
+        trailer_cols.add(arrow + _display_width(spec.segments[0][0] + spec.segments[1][0]))
+    assert glyph_cols == {_ARROW}
+    assert len(trailer_cols) == 1
+
+
+def test_node_keys_are_stable_and_unique():
+    first = build_claim_nodes(_crowded_view(), 88)
+    second = build_claim_nodes(_crowded_view(), 88)
+
+    def keys(specs):
+        out = []
+        for spec in specs:
+            out.append(spec.key)
+            out.extend(keys(spec.children))
+        return out
+
+    assert keys(first) == keys(second)
+    assert len(keys(first)) == len(set(keys(first)))
+    # 同一個 JobRef 同時是等待啟動與啟動受阻：role 不同，key 不撞。
+    job_keys = [key for key in keys(first) if "/job/" in key]
+    assert "claim-with-a-rather-long-identifier-0001/job/pending/job-2#3" in job_keys
+    assert "claim-with-a-rather-long-identifier-0001/job/refused/job-2#3" in job_keys
+    # 寬度不同不影響 key（重排時展開狀態與游標得以保留）。
+    assert keys(build_claim_nodes(_crowded_view(), 40)) == keys(first)
+
+
+@pytest.mark.parametrize("width", range(0, 60))
+def test_fit_trailer_never_exceeds_budget(width):
+    from paulshaclaw.cockpit.jobs_panel import _fit_trailer
+
+    parts = ("sample-repo", "feature/393-thala-jobs-claim-centric-panel", "owner/sample-repo#393")
+    assert _display_width(_fit_trailer(parts, width)) <= max(width, 0)

@@ -109,12 +109,14 @@ def _fit_trailer(parts: tuple[str, ...], width: int) -> str:
     """
     kept = [part for part in parts if part]
     dropped = False
-    while kept and _display_width(" · ".join(kept)) > width:
-        if len(kept) == 1:
-            budget = width - 2 if dropped else width  # dropped 時預留 " …" 兩欄
-            if budget >= _TRAILER_ELLIPSIZE_MIN:
-                kept[0] = _ellipsize_middle(kept[0], budget)
-                break
+
+    def budget() -> int:
+        return width - 2 if dropped else width  # dropped 時預留 " …" 兩欄，結果永不超寬
+
+    while kept and _display_width(" · ".join(kept)) > budget():
+        if len(kept) == 1 and budget() >= _TRAILER_ELLIPSIZE_MIN:
+            kept[0] = _ellipsize_middle(kept[0], budget())
+            break
         kept.pop()
         dropped = True
     text = " · ".join(kept)
@@ -202,7 +204,8 @@ if _HAS_TEXTUAL:
                 width = int(self.size.width) - 2
             except (TypeError, ValueError, AttributeError):
                 return _JOBS_WIDTH_FALLBACK
-            return width if width > 40 else _JOBS_WIDTH_FALLBACK
+            # 量得到就照實際寬度排（窄面板不再假裝成 88 欄而溢出）；尚未 layout 才退回。
+            return width if width > 0 else _JOBS_WIDTH_FALLBACK
 
         def on_resize(self, event: object) -> None:
             # resize 立即以新寬度重排（#308）；寬度沒實質改變時投影 diff 會判
