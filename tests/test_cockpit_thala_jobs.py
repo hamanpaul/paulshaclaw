@@ -214,6 +214,28 @@ def test_closed_claims_sink_into_collapsed_group():
     assert "已結案（done）" in _text(specs[1])
 
 
+def test_questions_left_on_closed_claims_are_not_counted_as_pending():
+    view = jobs_view_from(
+        [
+            claim_status(
+                "claim-withdrawn",
+                closure={"reject": {"reason": "r", "decided_by": "cancel-1"}},
+                rendered={"actions": ["x"], "blocked_reasons": [{"retry_exhausted": "build"}]},
+            ),
+            claim_status("claim-ask"),
+        ],
+        [
+            ["claim-withdrawn", {"resolve_blocked": {"retry_exhausted": "build"}}],
+            ["claim-ask", {"final_approval": "ship-1"}],
+        ],
+    )
+    assert view.attention_count == 1
+    assert view.decision_count == 1
+    assert not _claim(view, "claim-withdrawn").needs_attention
+    assert _claim(view, "claim-ask").needs_attention
+    assert "1 待回答" in jobs_border(view)[0]
+
+
 def test_open_count_comes_from_thala_open_claim_count():
     view = jobs_view_from([claim_status("claim-a")], runtime=runtime_view(open_claims=5))
     assert jobs_border(view) == ("JOBS · 5 open", "thala")

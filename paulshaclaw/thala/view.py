@@ -79,6 +79,8 @@ class ClaimView:
 
     @property
     def needs_attention(self) -> bool:
+        if self.closed:
+            return False
         return MARK_AWAITING_ANSWER in self.marks or MARK_NEEDS_CANCEL in self.marks
 
     @property
@@ -256,6 +258,9 @@ def build_jobs_view(
 ) -> JobsView:
     current = time.time() if now is None else now
     details = details or {}
+    # thala 的 decision queue 會留著已撤回 claim 結案前的詢問；已結案的不算待回答。
+    closed = {status.claim for status in snapshot.claims if status.closure is not None}
+    queue = tuple(item for item in queue if item.claim not in closed)
     by_claim: dict[str, list[DecisionItem]] = {}
     for item in queue:
         by_claim.setdefault(item.claim, []).append(item)
