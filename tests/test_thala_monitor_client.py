@@ -23,6 +23,7 @@ from thala_fake_monitor import (
     FakeMonitorServer,
     FakeMonitorState,
     claim_status,
+    doctor_view,
     job_inspect,
     runtime_view,
 )
@@ -196,6 +197,14 @@ def test_inspect_job_extracts_stage_persona_agent_model() -> None:
     )
 
 
+def test_doctor_returns_the_reply_untouched_including_unknown_fields() -> None:
+    state = FakeMonitorState(doctor=doctor_view(candidate_refs=7, future_field={"x": 1}))
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path).session() as session:
+            assert session.doctor() == state.doctor
+        assert server.queries() == [{"query": "doctor"}]
+
+
 def test_error_replies_map_to_typed_exceptions() -> None:
     with FakeMonitorServer() as server:
         server.overrides["status"] = lambda query: {
@@ -299,6 +308,7 @@ def test_client_never_sends_write_shaped_queries() -> None:
         "inspect",
         "events",
         "recent_closures",
+        "doctor",
     }
     source = open(monitor.__file__, encoding="utf-8").read()
     sent = {

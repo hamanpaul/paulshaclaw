@@ -66,6 +66,19 @@ def runtime_view(
     return view
 
 
+def doctor_view(**overrides: Any) -> dict[str, Any]:
+    """DoctorView 的最小合成值；前兩項在 monitor 的回覆裡固定是 0（只有 Thala 的 CLI 會計算）。"""
+    base: dict[str, Any] = {
+        "orphan_worktrees": 0,
+        "residual_local_branches": 0,
+        "temporary_refs": 0,
+        "candidate_refs": 0,
+        "entries": [],
+    }
+    base.update(overrides)
+    return base
+
+
 def notification(cursor: int, kind: str = "next_step_changed", claim: str | None = "claim-a") -> dict[str, Any]:
     return {
         "cursor": cursor,
@@ -88,6 +101,7 @@ class FakeMonitorState:
     high_water: int = 0
     jobs: dict[tuple[str, str, int], dict[str, Any]] = field(default_factory=dict)
     closures: list[dict[str, Any]] = field(default_factory=list)
+    doctor: dict[str, Any] = field(default_factory=doctor_view)
     degraded: bool = False
 
     def add_notification(self, kind: str = "next_step_changed", claim: str | None = "claim-a") -> int:
@@ -210,6 +224,8 @@ class FakeMonitorServer:
         state = self.state
         if name == "runtime_status":
             return {"runtime_status": state.runtime}
+        if name == "doctor":
+            return {"doctor": state.doctor}
         if name == "status":
             claims = state.claims
             if query.get("claim"):

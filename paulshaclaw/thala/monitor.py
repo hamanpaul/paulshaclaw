@@ -13,7 +13,7 @@
   為 tag 的 snake_case）、``MonitorReply``／``MonitorError``（外部 tag）。
 
 consumer 只送查詢（status、decision_queue、next_step、inspect、events、
-recent_closures、runtime_status），本模組沒有任何寫入請求。回覆一律寬鬆
+recent_closures、runtime_status、doctor），本模組沒有任何寫入請求。回覆一律寬鬆
 解析：未知欄位與未知 enum 變體保留原值、不視為錯誤（M6 §5.3、paulshaclaw#393）。
 """
 from __future__ import annotations
@@ -734,6 +734,10 @@ class MonitorSession:
 
     def runtime_status(self) -> RuntimeSummary:
         return RuntimeSummary.parse(self.request({"query": "runtime_status"}, "runtime_status"))
+
+    def doctor(self) -> Mapping[str, Any]:
+        """診斷原文。monitor 只查 DB 與 daemon 檔案，內容比 Thala 自己的 ``doctor`` 指令少。"""
+        return _map(self.request({"query": "doctor"}, "doctor"))
 
     def status(self, claim: str | None = None) -> StatusSnapshot:
         snapshot = StatusSnapshot.parse(self.request({"query": "status", "claim": claim}, "status"))
