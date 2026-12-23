@@ -201,8 +201,8 @@ if _HAS_TEXTUAL:
                     node.expand()
 
         def _fetch(self, node) -> None:
-            if node.id in self._loading:
-                return
+            if node.id in self._loading or node not in node.parent.children:
+                return  # 已在查詢；或按鍵、展開的 message 處理前，節點已被重查換掉
             self._loading.add(node.id)
             entry = node.data
             if entry.more is not None:

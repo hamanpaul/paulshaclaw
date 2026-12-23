@@ -521,6 +521,24 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(section.children), 101)
             self.assertIsNone(self.app._exception)
 
+    async def test_key_handled_after_its_node_was_replaced_is_dropped(self) -> None:
+        """按鍵的 message 可能排在重查結果後面：那時節點已不在樹上，不再查詢。"""
+        self._use(closures=[closure_view(f"claim-{seq:03d}", seq) for seq in range(150)])
+        async with self.app.run_test(size=(80, 24)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 4)
+            claim, older = section.children[0], section.children[-1]
+            tree.select_node(section)
+            await pilot.press("r")
+            await self._until(pilot, lambda: section.children[-1] is not older, "沒有重查")
+            tree.post_message(tree.NodeSelected(older))
+            tree.post_message(tree.NodeExpanded(claim))
+            await pilot.pause(0.1)
+            self.assertEqual({query["query"] for query in self.server.queries()}, {"recent_closures"})
+            self.assertEqual(len(self.server.queries()), 2)
+            self.assertEqual(len(section.children), 101)
+            self.assertIsNone(self.app._exception)
+
     # -- 從 JOBS 選取的 claim 開啟 ------------------------------------------------
 
     async def _open_from_jobs(self, pilot, row: int):
