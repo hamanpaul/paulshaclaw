@@ -191,8 +191,9 @@ PY
 
 狀態查詢走 Thala 的唯讀 consumer socket，執行前先設 `PSC_THALA_CONSUMER_SOCKET`（見 README §E）。
 `thala: ok` 表示連得上且協定相容；`not_configured`、`unavailable`、`incompatible` 或 `degraded`
-依 README §E 與 paulsha-thala 的 consumer runbook 診斷。上例刻意不輸出 claim 內容、environment、
-token 或帳號資訊；分享結果時將家目錄匿名化。
+依 README §E 診斷（含所需的 Thala 版本）。`paulsha-cortex absent: False` 表示這個 venv 還留著舊版的
+套件，依 README §D 停用舊 units 並移除。上例刻意不輸出 claim 內容、environment、token 或帳號資訊；
+分享結果時將家目錄匿名化。
 
 bot 的 `/manager status` 是聊天命令，與上例查同一個 socket；`psc coordinator|deck|monitor` 已退役，
 只印指引。不要為查版本執行裸 `psc` 或 `paulshaclaw`：它們會啟動及接管 operator shell。
@@ -382,10 +383,8 @@ rm -f ~/.config/paulshaclaw/demo-agent.secret.env \
 ```
 
 清理前請先確認該 instance 確非你實際使用的部署；若有意保留的 state/secret 內容，
-先備份再刪。`~/.agents/core/runtime/cortex-manager.env` 若被 `scripts/start.sh`
-改寫成錯誤的 `PSC_REPO_ROOT`，以 paulsha-cortex checkout 下重新跑
-`python -m paulsha_cortex.cli install service` 導正（#285 問題 B 的 start.sh 側已加
-fail-closed 檢查，不會再覆寫指向別 repo 的 env）。
+先備份再刪。`~/.agents/core/runtime/cortex-manager.env` 是 Thala M6 前舊治理平面的設定，
+`scripts/start.sh` 已不再讀寫它（#285 問題 B 隨之消失）；舊 units 的停用步驟見 README §D。
 
 ### 8.9 template 預檢、失敗報告與 installed-wheel 邊界（#326）
 
@@ -490,5 +489,5 @@ lock 檔：`paulshaclaw-start.lock`，路徑解析順序 `PSC_START_LOCK` >
   接管後重取鎖。
 - cortex fallback 與它的 degraded 啟動規則（#346）隨 Thala M6 移除。Thala 連不上時 operator
   shell 照常啟動，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded（README §E）。
-- release 路徑的 fail-closed 條款（start lock 接管、telegram 半套設定、`run_cockpit` 缺
-  TMUX_PANE）不變。
+- release 路徑的 fail-closed 條款（start lock 接管、telegram 半套設定或未在期限內就緒、
+  `run_cockpit` 缺 TMUX_PANE）不變；dream 與 cost 提早退出不擋啟動，只記在各自的 log。

@@ -1,6 +1,6 @@
 # WSL 磁碟容量監控
 
-bot listener 每輪 polling 呼叫容量監控；啟動後首次立即檢查，之後以 monotonic clock 每 20 分鐘檢查一次。bot 未啟動時不監控。這是 Stage 5 的量測與通知功能，容量治理仍由 Cortex 負責。
+bot listener 每輪 polling 呼叫容量監控；啟動後首次立即檢查，之後以 monotonic clock 每 20 分鐘檢查一次。bot 未啟動時不監控。這是 Stage 5 的量測與通知功能，不做容量治理：只提供建議，不執行刪除。
 
 狀態固定寫入 `paths.state_path("space-monitor.json")`，預設為 `$HOME/.agents/state/space-monitor.json`；遵循 `PSC_STATE_ROOT`、`PSC_AGENTS_ROOT` 與 `PSC_HOME_ROOT`。每次成功量測以原子替換更新 JSON；讀取容量失敗會保留上次狀態，因此 agent 必須檢查 `checked_at`。通知先於掃描及寫檔，磁碟滿導致寫檔失敗仍會嘗試 Telegram；錯誤只記錄 log。沒有另一份 LOW 旗標，因為同一磁碟上的旗標也可能無法寫入。
 

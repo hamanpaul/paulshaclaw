@@ -131,7 +131,7 @@ flowchart TB
 - **Developer 開發安裝**：clone repo 後 editable install，含可跑測試的完整 runtime（見 §B）。
 
 完整 release 契約（版本來源一致性、前置 gate、失敗重跑、撤回規則、distribution strategy 裁決）見 [`docs/release-contract.md`](./docs/release-contract.md)。
-安裝後的 entrypoint／import origin／唯讀 control API 查核以該文件 §6.1 為準；
+安裝後的 entrypoint／import origin／Thala 唯讀查詢查核以該文件 §6.1 為準；
 [薄操作層驗收紀錄](./docs/research/2026-10-15-thin-shell-acceptance.md) 區分已安裝版本、候選程式與實測限制。
 
 ### A. 從 release artifact 安裝（end-user 生產安裝）
@@ -210,7 +210,7 @@ pipx 會自建隔離 venv 並把 `paulshaclaw`／`psc` 露出到 `~/.local/bin`�
 
 - **二擇一、後起的為主**：兩者共用同一把 start lock，新啟動的那套會先停掉既有的（process 持有者送 SIGTERM、systemd 持有者走 `systemctl --user stop`），**停不掉即 fail-closed** 明確報告、絕不兩套並存。接管邊界僅及操作面自身行程與 units，不波及 hippo 或其他平面的常駐服務。
 - 與 `psc` 的區隔：`psc <子命令>` 是相容用的 **dispatcher**（coordinator/deck/monitor 已於 Thala M6 退役，只印指引），`paulshaclaw` 是 operator shell 的**啟動入口**。唯一交集是 **`psc` 不帶參數＝`paulshaclaw up`**（#357，短名直接啟動）；`down`／`status`／`--no-cockpit` 仍只有 `paulshaclaw` 有。
-- **degraded 啟動（#346）**：`paulshaclaw` 的子服務起不來時 cockpit 仍照常啟動，並在 stderr 印出 degraded 警告與對應 log 路徑；Thala 不可用時 cockpit JOBS 顯示 degraded，不影響啟動。
+- **子服務起不來時**：Telegram 只設定一半，或 listener 沒有在期限內就緒（預設 40 秒），`paulshaclaw` 印出原因後以 exit 1 結束，不啟動 cockpit。dream 與 cost 提早退出不影響啟動，也不會印警告，只能從 `~/.agents/log/` 的 `dream.log`、`cost.log` 看到。Thala 不可用時 cockpit JOBS 顯示 degraded，不影響啟動。
 - **Cockpit Work Panes**：前景 Claude、Codex、Copilot、pi 與 agy 會顯示統一的 `[agent] 任務標題`；沒有可用標題時顯示 `[agent] 工作目錄`。shell／Node wrapper 透過同一 tty 的前景 process group 辨識，背景 agent 不會把一般 pane 誤標。每次 refresh 與 minicom 共用一次有 timeout 的行程掃描；查詢失敗時保留既有摘要與直接回報的 agent 名稱，不讀取 pane 內容或私人任務紀錄。
 
 ### B. 開發安裝（clone + editable install）
@@ -245,17 +245,43 @@ hippo doctor          # 記憶側健檢
 
 - 編排服務由 Thala 自己的部署流程管理（paulsha-thala 的 runbook）；paulshaclaw 不安裝、不啟動它。
 
-### D. 既有機器：`cutover-to-planes.sh` 已退役（Thala M6）
+### D. 既有機器：停用舊治理平面（Thala M6）
 
-`scripts/cutover-to-planes.sh` 原本負責安裝並啟用舊治理平面的服務；M6 起編排改由 Thala 負責，這支腳本
-整支退役（執行時只印替代做法、不做任何事、回傳非零）。既有機器請改用 §B 刷新 repo `.venv`、依
-paulsha-hippo 文件安裝記憶平面，並依 §E 讓 paulshaclaw 連上 Thala 的 consumer socket。
+M6 前的 `scripts/start.sh` 與 `scripts/cutover-to-planes.sh` 會安裝並啟用 `paulsha-cortex` 的 systemd user
+units。新版不再管理這些 units，也**不會替你停用**：放著不管，舊 manager 可能繼續在背景派工，或因套件已不在
+而反覆啟動失敗。裝過舊版的機器請依序執行：
+
+1. 停用舊 units（當時設過 `PSC_INSTANCE` 的話，把 `cortex` 換成該值）：
+
+   ```bash
+   systemctl --user disable --now cortex-manager.timer cortex-manager.service cortex-monitor.service
+   ```
+
+   若 `~/.agents/core/runtime/cortex-manager.env` 的 `PSC_REPO_ROOT` 指向別的 repo，這組 units 是替那個
+   repo 裝的，請先確認再停用。
+
+2. 從裝過舊版的 venv 移除舊套件，或直接刪除並重建該 venv（`pip install --upgrade --force-reinstall`
+   不會移除它）。下列指令只需執行符合自己安裝方式的：
+
+   ```bash
+   .venv/bin/python -m pip uninstall paulsha-cortex                    # §B 的 repo .venv
+   ~/.venv-paulshaclaw/bin/python -m pip uninstall paulsha-cortex      # §A 的手動 venv
+   pipx uninstall paulsha-cortex                                       # 另外用 pipx 裝過 cortex CLI
+   ```
+
+3. 依 §B 刷新 repo `.venv`（或依 §A 換裝新 wheel）、依 paulsha-hippo 文件安裝記憶平面，並依 §E 讓
+   paulshaclaw 連上 Thala 的 consumer socket。
+
+`scripts/cutover-to-planes.sh` 已整支退役：執行時只印替代做法、不做任何事、回傳非零。
 
 ### E. 連接 Thala monitor（唯讀 consumer，WP-C6／C7）
 
 cockpit JOBS 與 Telegram `/manager status` 透過 Thala 的**唯讀 consumer socket**（monitor 協定 3，一行
-JSON 請求／回覆）查詢；不讀 Thala 的 SQLite、不送任何寫入。consumer 帳號需加入 Thala 的 consumer 群組
-（群組與 socket 權限依 paulsha-thala `docs/runbook/monitor-consumer.md`）。
+JSON 請求／回覆）查詢；不讀 Thala 的 SQLite、不送任何寫入。
+
+**Thala 版本需求**：必須是支援 monitor 協定 3、且提供唯讀 consumer socket 的版本；較早的 Thala 沒有這個
+socket，cockpit JOBS 與 `/manager status` 就查不到狀態（operator shell 其餘功能不受影響）。socket 與它的
+consumer 群組由 Thala 部署端設定，執行 paulshaclaw 的帳號必須加入該群組。
 
 | 環境變數 | 說明 |
 |---|---|
