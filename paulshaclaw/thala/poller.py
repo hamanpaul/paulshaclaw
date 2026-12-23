@@ -7,6 +7,7 @@ persona、agent_model（依 JobRef 快取；事件提到的 claim 會讓快取�
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -45,6 +46,7 @@ from paulshaclaw.thala.view import (
 #: 輪詢間隔（秒）。#393：只做唯讀查詢、間隔至少 30 秒。
 DEFAULT_INTERVAL_SECONDS = 30.0
 MIN_INTERVAL_SECONDS = 30.0
+MAX_INTERVAL_SECONDS = 3600.0
 INTERVAL_ENV = "PSC_THALA_POLL_SECONDS"
 CURSOR_PATH_ENV = "PSC_THALA_CURSOR_PATH"
 #: 每輪最多補查幾個 job 的 inspect，限制單輪延遲。
@@ -59,7 +61,10 @@ def interval_from_env(env: Mapping[str, str] | None = None) -> float:
         value = float(raw) if raw else DEFAULT_INTERVAL_SECONDS
     except ValueError:
         value = DEFAULT_INTERVAL_SECONDS
-    return max(value, MIN_INTERVAL_SECONDS)
+    if not math.isfinite(value):
+        # inf 會讓 Event.wait 溢位而結束輪詢執行緒；nan 會立即返回而忙迴圈打 socket。
+        value = DEFAULT_INTERVAL_SECONDS
+    return min(max(value, MIN_INTERVAL_SECONDS), MAX_INTERVAL_SECONDS)
 
 
 def default_cursor_path(env: Mapping[str, str] | None = None) -> Path:

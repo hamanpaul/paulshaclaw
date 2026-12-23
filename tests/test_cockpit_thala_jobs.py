@@ -13,7 +13,7 @@ import pytest
 from paulshaclaw.cockpit.thala_jobs import build_claim_nodes, jobs_border, jobs_message
 from paulshaclaw.thala.consumer import CursorStore, MemoryCursorStore
 from paulshaclaw.thala.monitor import JobDetail, JobRef, ThalaMonitorClient
-from paulshaclaw.thala.poller import ThalaJobsPoller
+from paulshaclaw.thala.poller import INTERVAL_ENV, ThalaJobsPoller, interval_from_env
 from paulshaclaw.thala.view import (
     MARK_ANSWER_PENDING,
     MARK_AWAITING_ANSWER,
@@ -885,3 +885,30 @@ def test_stop_cancels_a_pending_start():
         assert not thread.is_alive() and not poller.running
         assert poller.start() is True  # 舊的結束後可以正常再啟動
         poller.stop(timeout=5)
+
+
+# -- 輪詢間隔的邊界值（終審 #2） ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 30.0),
+        ("", 30.0),
+        ("abc", 30.0),
+        ("5", 30.0),
+        ("-1", 30.0),
+        ("600", 600.0),
+        # 非有限值：inf 會讓 Event.wait 溢位、執行緒結束；nan 會立即返回而忙迴圈打 socket。
+        ("inf", 30.0),
+        ("-inf", 30.0),
+        ("1e999", 30.0),
+        ("nan", 30.0),
+        # 有限但過大：同樣會溢位，收斂到上限。
+        ("1e10", 3600.0),
+        ("3601", 3600.0),
+    ],
+)
+def test_poll_interval_is_always_finite_and_bounded(raw, expected):
+    env = {} if raw is None else {INTERVAL_ENV: raw}
+    assert interval_from_env(env) == expected
