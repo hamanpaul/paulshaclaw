@@ -52,7 +52,9 @@ def extract_changelog_section(repo_root: Path, version: str) -> str:
     target = next((m for m in matches if m.group("ver") == version), None)
     if target is None:
         raise LookupError(f"CHANGELOG.md 找不到 ## [{version}] section")
-    start = target.end()
+    # 從標題的下一行開始，避免把 ``## [X.Y.Z] - 日期`` 的「- 日期」當成內容。
+    eol = text.find("\n", target.end())
+    start = eol if eol != -1 else len(text)
     nxt = next((m for m in matches if m.start() > target.start()), None)
     end = nxt.start() if nxt is not None else len(text)
     return text[start:end].strip()

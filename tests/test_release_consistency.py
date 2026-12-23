@@ -196,9 +196,8 @@ def test_extract_notes_outputs_section_body() -> None:
             check=False,
         )
         assert result.returncode == 0, result.stderr
-        assert "- released item" in result.stdout
-        assert "- unreleased item" not in result.stdout
-        assert "- old" not in result.stdout
+        # 精確比對：標題行剩餘的「- 日期」不得混進 release notes 的第一行。
+        assert result.stdout == "- released item\n"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

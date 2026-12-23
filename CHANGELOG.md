@@ -30,6 +30,7 @@ and this project adheres to Semantic Versioning.
 
 ### Fixed
 - cockpit 的 `m`／`?` 視窗開著時遇到 30 秒週期刷新，不再結束整個 app。
+- GitHub release notes 的第一行不再多出一個只有日期的項目。
 
 ## [0.2.12] - 2026-10-15
 
