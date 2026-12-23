@@ -58,6 +58,23 @@ def test_socket_path_falls_back_to_the_standard_direct_deployment_socket(tmp_pat
     )
 
 
+def test_socket_path_fallback_ignores_sockets_of_other_accounts_and_symlinks(tmp_path, monkeypatch) -> None:
+    """標準位置只用於同 UID 直接部署：別的帳號擁有的 socket、指向 socket 的 symlink 都不採用。"""
+    env = {"XDG_RUNTIME_DIR": str(tmp_path)}
+    path = tmp_path / "thala-default" / "consumer" / "monitor.sock"
+    path.parent.mkdir(parents=True)
+    real = tmp_path / "elsewhere.sock"
+    os.mknod(real, stat.S_IFSOCK | 0o600)
+    path.symlink_to(real)
+    assert resolve_socket_path(env) is None, "symlink 不跟隨"
+    path.unlink()
+    os.mknod(path, stat.S_IFSOCK | 0o600)
+    assert resolve_socket_path(env) == str(path)
+    owner = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    assert resolve_socket_path(env) is None, "擁有者不是目前帳號"
+
+
 def test_tests_never_resolve_the_live_consumer_socket() -> None:
     """conftest 的隔離也要涵蓋標準位置，否則在有 Thala 的機器上跑測試會連到真的 socket。"""
     assert resolve_socket_path() is None

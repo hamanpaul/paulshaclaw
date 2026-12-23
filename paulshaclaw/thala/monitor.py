@@ -49,17 +49,19 @@ RUNTIME_DIR_ENV = "XDG_RUNTIME_DIR"
 DIRECT_CONSUMER_SOCKET = ("thala-default", "consumer", "monitor.sock")
 
 
-def _is_socket(path: str) -> bool:
+def _is_own_socket(path: str) -> bool:
+    """path 本身（不跟隨 symlink）是 socket，且擁有者是目前的有效 UID。"""
     try:
-        return stat.S_ISSOCK(os.stat(path).st_mode)
+        info = os.lstat(path)
     except OSError:
         return False
+    return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
 
 
 def resolve_socket_path(env: Mapping[str, str] | None = None) -> str | None:
     """consumer socket 路徑：``PSC_THALA_CONSUMER_SOCKET`` 優先，其次容器部署的
     ``${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock``；都沒設時，用同 UID 直接部署
-    的標準位置（該 socket 存在才算），否則回 None（未設定）。
+    的標準位置（該 socket 存在且屬於目前帳號才算），否則回 None（未設定）。
 
     其他直接部署（UID 模式 ``/run/thala-<instance>/consumer/monitor.sock``、自訂的 instance 或
     暫存根目錄）一律以 ``PSC_THALA_CONSUMER_SOCKET`` 明確指定，不猜。
@@ -74,7 +76,7 @@ def resolve_socket_path(env: Mapping[str, str] | None = None) -> str | None:
     runtime_dir = (source.get(RUNTIME_DIR_ENV) or "").strip()
     if runtime_dir:
         standard = os.path.join(runtime_dir, *DIRECT_CONSUMER_SOCKET)
-        if _is_socket(standard):
+        if _is_own_socket(standard):
             return standard
     return None
 
