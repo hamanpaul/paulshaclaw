@@ -238,7 +238,7 @@ def _claim_column(claims: tuple[ClaimView, ...], width: int) -> int:
 
 
 def build_claim_nodes(view: JobsView, width: int) -> tuple[JobsNodeSpec, ...]:
-    """``JobsView`` → Tree 節點；未結案在前，已結案收成一個預設收合的群。
+    """``JobsView`` → Tree 節點；未結案在前，最近結案的收成一個預設收合的群（新到舊）。
 
     ``width`` 是面板可寫入的顯示寬度；每個主列（含展開箭頭與 guide 縮排）都不超過它。
     """
@@ -249,7 +249,8 @@ def build_claim_nodes(view: JobsView, width: int) -> tuple[JobsNodeSpec, ...]:
     specs = [_claim_spec(claim, open_col, width) for claim in open_claims]
     if closed:
         closed_col = _claim_column(closed, width - _GUIDE_WIDTH)
-        label = _truncate(f"已結案（status 內）{len(closed)} 件", width - _ARROW_WIDTH - _display_width(_GLYPH))
+        # thala 的 status 只帶最近 50 件；全部的在瀏覽器。
+        label = _truncate(f"最近結案 {len(closed)} 件（全部：m）", width - _ARROW_WIDTH - _display_width(_GLYPH))
         specs.append(
             JobsNodeSpec(
                 key="__closed__",

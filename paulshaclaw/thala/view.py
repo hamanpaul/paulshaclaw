@@ -86,6 +86,7 @@ class ClaimView:
     #: 到取得（或 ``JobsView.with_ages_at`` 指定）的時間為止，距離推導幾秒。
     age_seconds: int | None
     projection_errors: tuple[str, ...] = ()
+    closure_unix: int | None = None
 
     @property
     def awaiting_answer(self) -> bool:
@@ -275,12 +276,15 @@ def build_claim_view(
             f"{error.code}" + (f"/{error.cause_code}" if error.cause_code else "")
             for error in status.projection_errors
         ),
+        closure_unix=status.closure_unix,
     )
 
 
 def _rank(view: ClaimView) -> tuple[int, int, int, int]:
+    if view.closed:
+        return (1, -(view.closure_unix or 0), 0, 0)  # 沉底，新到舊；沒有結案時間的排最後
     return (
-        1 if view.closed else 0,
+        0,
         0 if view.needs_attention else 1,
         0 if view.is_running else 1,
         0 if view.jobs else 1,
@@ -398,5 +402,5 @@ def format_status_text(view: JobsView, *, max_claims: int = 20) -> str:
         lines.append("（沒有未結案的 claim）")
     closed = view.closed_claims
     if closed:
-        lines.append(f"已結案（status 內）: {len(closed)}")
+        lines.append(f"最近結案: {len(closed)}")
     return "\n".join(lines)

@@ -231,6 +231,27 @@ class JobsExpandCollapseTests(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class JobsPanelCollapseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_collapsed_panel_stays_empty_after_resize_and_refills_on_expand(self) -> None:
+        """`j` 收合會改變面板大小、觸發 resize：不得把節點畫回只剩一列的面板。"""
+        app = make_app(jobs_view=_ready_group_status(3))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            jobs = app.query_one("#global-jobs")
+            self.assertEqual(len(jobs.root.children), 3)
+            await pilot.press("j")
+            await pilot.pause()
+            self.assertEqual(len(jobs.root.children), 0)
+            await pilot.resize_terminal(70, 40)
+            await pilot.pause()
+            self.assertEqual(len(jobs.root.children), 0)
+            self.assertEqual(str(jobs.border_title), "JOBS ▸ · 3 open")  # 標題仍看得到摘要
+            await pilot.press("j")
+            await pilot.pause()
+            self.assertEqual(len(jobs.root.children), 3)
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsScrollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_scrolling_past_max_height_advances_scroll_offset(self) -> None:
         # max_height 展開態是 12：25 個 claim 保證超過一頁，逼出直向捲動。

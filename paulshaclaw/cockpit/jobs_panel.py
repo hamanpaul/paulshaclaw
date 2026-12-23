@@ -238,7 +238,7 @@ if _HAS_TEXTUAL:
                 if spec.key == cursor_key:
                     restored[0] = node
 
-            self.clear()
+            super().clear()
             self._last_projection = projection
             for spec in specs:
                 build(self.root, spec)
@@ -263,11 +263,12 @@ if _HAS_TEXTUAL:
             # 外部（收合分支）直呼 clear() 時投影快取必須一併失效，否則展開後
             # 同一份 groups 會被 diff 判「沒變」而跳過重建，Tree 停留在空白。
             self._last_projection = None
+            # 收合本身就會觸發 on_resize；builder 也要忘掉，否則節點立刻被畫回來。
+            self._builder = None
             return super().clear()
 
         def set_message(self, text: str, style: str = "#64748B") -> None:
             """清空並顯示單一 leaf 訊息（degraded／未設定／0 claims 用）。"""
-            self._builder = None
             projection = (("__message__", text),)
             if projection == self._last_projection:
                 return

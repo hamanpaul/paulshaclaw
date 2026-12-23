@@ -214,6 +214,33 @@ def test_closed_claims_sink_into_collapsed_group():
     assert "已結案（done）" in _text(specs[1])
 
 
+def test_closed_claims_are_listed_newest_first():
+    """thala 的 status 依 claim 名稱排序；結案群是「最近結案」，依結案時間由新到舊。"""
+    from paulshaclaw.thala.view import format_status_text
+
+    done = {"done": {"merge_commit": "c"}}
+    view = jobs_view_from(
+        [
+            claim_status("claim-a-unknown", closure=done),  # 舊紀錄沒有結案時間：排最後
+            # 啟動受阻的歷史紀錄不影響順序。
+            claim_status(
+                "claim-b-old", closure=done, closure_unix=100,
+                launch_refusals=[[{"job": "job-1", "attempt": 1}, ["reservation_invalid"]]],
+            ),
+            claim_status("claim-c-newest", closure=done, closure_unix=300),
+            claim_status("claim-d-middle", closure={"reject": {"reason": "r", "decided_by": "d"}}, closure_unix=200),
+            claim_status("claim-e-open"),
+        ]
+    )  # fmt: skip
+    opened, closed = build_claim_nodes(view, 100)
+    assert opened.key == "claim-e-open"
+    assert _text(closed).startswith("• 最近結案 4 件（全部：m）")
+    assert [spec.key for spec in closed.children] == [
+        "claim-c-newest", "claim-d-middle", "claim-b-old", "claim-a-unknown",
+    ]  # fmt: skip
+    assert "最近結案: 4" in format_status_text(view)
+
+
 def test_questions_left_on_closed_claims_are_not_counted_as_pending():
     view = jobs_view_from(
         [

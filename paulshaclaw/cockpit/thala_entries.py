@@ -266,10 +266,10 @@ JOBS_ARE_PARTIAL = "只含這份回覆提到的 job；Thala 目前沒有列出�
 _CLAIM_FIRST = ("closure", "questions", "progress", "rendered", "cost")
 
 
-def _claim_note(view: ClaimView, closure_unix: int | None = None) -> str:
+def _claim_note(view: ClaimView) -> str:
     """claim 列的次要文字；標記與 JOBS 相同。"""
     marks = "".join(f"[{mark}] " for mark in _row_marks(view))
-    when = f"結案 {brief(closure_unix, 'closure_unix')}" if view.closed else view.freshness
+    when = f"結案 {brief(view.closure_unix, 'closure_unix')}" if view.closed else view.freshness
     identity = (part for part in (view.project, view.target_branch, view.issue) if part != MISSING)
     return marks + " · ".join((*identity, when))
 
@@ -340,7 +340,7 @@ def load_claim(session: MonitorSession, claim: str, known: Mapping[str, object] 
         text=lambda: JOBS_ARE_PARTIAL,
         expand=True,
     )
-    return Loaded((*problem, full, known_jobs, *entries), _claim_note(view, status.closure_unix))
+    return Loaded((*problem, full, known_jobs, *entries), _claim_note(view))
 
 
 # -- job（inspect） ------------------------------------------------------------
@@ -408,7 +408,7 @@ def load_closed_claims(session: MonitorSession, before: tuple[int, int] | None =
     entries = [
         claim_entry(
             item.claim,
-            _claim_note(build_claim_view(ClaimStatus.parse(item.raw), (), {}, now), item.closure_unix),
+            _claim_note(build_claim_view(ClaimStatus.parse(item.raw), (), {}, now)),
             known=item.raw,
         )
         for item in page.closures

@@ -410,7 +410,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         self.app.jobs_poller.client = ThalaMonitorClient(self.server.path)
 
     async def test_opens_at_the_claim_selected_in_jobs(self) -> None:
-        # JOBS：claim-run、它的 job 子列、claim-idle、已結案（收合）。
+        # JOBS：claim-run、它的 job 子列、claim-idle、最近結案（收合）。
         for row, claim in ((0, "claim-run"), (1, "claim-run"), (2, "claim-idle")):
             with self.subTest(row=row):
                 self._app_with_jobs()
@@ -444,7 +444,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         self._app_with_jobs()
         async with self.app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
-            tree = await self._open_from_jobs(pilot, 3)  # 「已結案」群組列不是 claim
+            tree = await self._open_from_jobs(pilot, 3)  # 「最近結案」群組列不是 claim
             self.assertEqual(len(tree.root.children), len(thala_browser.SECTIONS))
             await pilot.press("escape")
             # JOBS 收合或沒有資料時，之前的游標不算數。
