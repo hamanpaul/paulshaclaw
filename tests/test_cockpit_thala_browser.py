@@ -18,10 +18,11 @@ except Exception:  # pragma: no cover - textual 未安裝時整檔跳過
 
 from paulshaclaw.cockpit import thala_browser
 from paulshaclaw.cockpit.thala_browser import ThalaBrowser
-from paulshaclaw.cockpit.thala_entries import Entry, Loaded
+from paulshaclaw.cockpit.thala_entries import NOT_PROVIDED, TABLES_UNSUPPORTED, Entry, Loaded
 from paulshaclaw.thala.monitor import ThalaMonitorClient
 from test_cockpit_jobs_ux import make_app
 from thala_fake_monitor import (
+    OMITTED,
     FakeMonitorServer,
     FakeMonitorState,
     claim_status,
@@ -30,6 +31,7 @@ from thala_fake_monitor import (
     job_inspect,
     jobs_view_from,
     runtime_view,
+    table,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -108,7 +110,9 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_is_queried_until_a_section_is_expanded(self) -> None:
         async with self.app.run_test(size=(80, 24)) as pilot:
             tree = await self._open(pilot)
-            self.assertEqual(self._labels(tree.root), ["執行環境", "診斷", "待回答", "未結案 claim", "已結案 claim"])
+            self.assertEqual(
+                self._labels(tree.root), ["執行環境", "診斷", "待回答", "未結案 claim", "已結案 claim", "資料表"]
+            )
             self.assertEqual(self.server.queries(), [])
 
             runtime = await self._expand(pilot, tree, 0)
@@ -234,7 +238,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             tree.select_node(doctor)
             await pilot.press("enter", "end")
             cursor = tree.cursor_node
-            self.assertEqual(cursor.data.key, "closed")
+            self.assertEqual(cursor.data.key, "tables")
             release.set()
             await self._loaded(pilot, doctor)
             await pilot.pause()
@@ -472,14 +476,15 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             self._use(claims=[claim_status("claim-249", closure={"done": {}})])
             first = await self._enter(pilot, tree, section.children[0])
 
-            await pilot.press("end", "enter")
+            tree.select_node(section.children[-1])
+            await pilot.press("enter")
             await self._until(pilot, lambda: len(section.children) == 201, "沒有載入第二頁")
             await pilot.pause()
             self.assertIs(section.children[0], first)
             self.assertTrue(first.is_expanded)
             self.assertEqual(tree.cursor_node.data.key, "claim-149", "游標停在新載入的第一筆")
 
-            await pilot.press("end")
+            tree.select_node(section.children[-1])
             await pilot.press("enter", "enter", "r")  # 載入中重複按不會多載入一頁
             await self._until(pilot, lambda: len(section.children) == 250, "沒有載入最後一頁")
             await pilot.pause()
@@ -495,8 +500,8 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             tree = await self._open(pilot)
             section = await self._expand(pilot, tree, 4)
             self.server.overrides["recent_closures"] = lambda query: "eof"
-            await pilot.press("end")
-            older = tree.cursor_node
+            older = section.children[-1]
+            tree.select_node(older)
             for key in ("enter", "r"):
                 await pilot.press(key)
                 await self._until(pilot, lambda: not self.app.screen._loading, "查詢沒有結束")
@@ -539,6 +544,93 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(section.children), 101)
             self.assertIsNone(self.app._exception)
 
+    # -- 資料表 ---------------------------------------------------------------
+
+    async def test_table_section_pages_rows_and_opens_them_column_by_column(self) -> None:
+        rows = [(n, f"[/x]\x1b[31m{n}", None, OMITTED) for n in range(150)]
+        self._use(tables={"empty": table("a"), "zz_future": table("n text nothing secret", *rows)})
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 5)
+            self.assertRegex(str(section.label), r"^資料表  2 張（1 張空表） · 取得 ")
+            self.assertEqual(self._labels(section), ["empty  0 筆", "zz_future  150 筆"])
+            self.assertEqual(self.server.queries(), [{"query": "tables"}], "展開前不查各表內容")
+
+            future = await self._enter(pilot, tree, section.children[1])
+            self.assertIn("150 筆，已載入 100 筆 · 取得 ", str(future.label))
+            await pilot.press("end")
+            self.assertIn("載入更舊", str(tree.cursor_node.label))
+            await pilot.press("enter")
+            await self._until(pilot, lambda: len(future.children) == 150, "沒有載入更舊的")
+            await pilot.pause()
+            self.assertEqual([child.data.key for child in future.children], [str(n) for n in range(150, 0, -1)])
+            self.assertEqual(tree.cursor_node.data.key, "50", "游標停在新載入的第一筆")
+
+            row = await self._enter(pilot, tree, future.children[-1])
+            self.assertEqual(
+                self._labels(row), ["完整內容", "n  0", "text  [/x][31m0", "nothing  NULL", f"secret  {NOT_PROVIDED}"]
+            )
+            await pilot.press("end")
+            await pilot.pause()
+            lines = "\n".join(self._screen_lines(tree))
+            self.assertIn("nothing  NULL", lines)
+            self.assertIn("secret  未提供", lines)
+            self.assertNotIn("\x1b", lines)
+            self.assertIsNone(self.app._exception)
+
+    async def test_claim_unfolds_to_its_tables_and_rows(self) -> None:
+        columns = "job_id attempt claim_id stage_id"
+        self._use(
+            claims=[claim_status("claim-a")],
+            jobs={("claim-a", "job-1", 2): job_inspect(
+                "claim-a", "job-1", 2, stage="build", persona="builder", harness="codex", model="m-1"
+            )},
+            tables={
+                "jobs": table(columns, ("job-1", 1, "claim-a", "plan"), ("job-1", 2, "claim-a", "build")),
+                "job_results": table("job_id attempt outcome", ("job-1", 1, "failed"), ("job-1", 2, "completed")),
+                "zz_future": table("claim_id x", ("claim-b", 1), ("claim-a", 2)),
+                "zz_unrelated": table("claim_id", ("claim-b",)),
+            },
+        )  # fmt: skip
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 3)
+            claim = await self._enter(pilot, tree, section.children[0])
+            jobs = self._child(claim, "jobs")
+            self.assertEqual(self._labels(jobs), ["job-1#2  build", "job-1#1  plan"])
+            self.assertEqual(self.server.queries("tables"), [], "展開資料表那一列才查")
+
+            history = await self._enter(pilot, tree, self._child(claim, "tables"))
+            self.assertEqual(self._labels(history), ["工作 jobs  2 筆", "zz_future  1 筆"])
+            future = self._child(history, "zz_future")
+            tree.select_node(future)
+            await pilot.press("enter")
+            row = await self._enter(pilot, tree, future.children[0])
+            self.assertEqual(self._labels(row), ["完整內容", "claim_id  claim-a", "x  2"])
+
+            job = await self._enter(pilot, tree, jobs.children[0])
+            history = await self._enter(pilot, tree, self._child(job, "tables"))
+            results = self._child(history, "job_results")
+            self.assertEqual(self._labels(results), ["#2  outcome=completed"])
+
+    async def test_older_thala_only_loses_the_table_views(self) -> None:
+        self._use(claims=[claim_status("claim-a", running_jobs=[{"job": "job-1", "attempt": 1}])])
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 5)
+            self.assertEqual(self._labels(section), [f"⚠ {TABLES_UNSUPPORTED}（r 重查）"])
+            claims = await self._expand(pilot, tree, 3)
+            claim = await self._enter(pilot, tree, claims.children[0])
+            self.assertEqual(self._labels(self._child(claim, "jobs")), ["job-1#1  執行中"])
+            self.assertEqual(
+                [child.data.key for child in claim.children if child.data.key not in ("", "jobs", "tables")][:2],
+                ["questions", "progress"],
+            )
+            history = await self._enter(pilot, tree, self._child(claim, "tables"))
+            self.assertEqual(self._labels(history), [f"⚠ {TABLES_UNSUPPORTED}（r 重查）"])
+            runtime = await self._expand(pilot, tree, 0)
+            self.assertIn("2 open", str(runtime.label))
+
     # -- 從 JOBS 選取的 claim 開啟 ------------------------------------------------
 
     async def _open_from_jobs(self, pilot, row: int):
@@ -575,7 +667,10 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                     self.assertGreater(len(selected.children), 5)
                     # 其他各節仍在下面，而且沒有查詢。
                     self.assertEqual(self._labels(tree.root)[1:], [entry.label for entry in thala_browser.SECTIONS])
-                    self.assertEqual({query["claim"] for query in self.server.queries()}, {claim})
+                    (jobs_query,) = self.server.queries("table_rows")
+                    self.assertEqual(jobs_query["filter"], {"claim_id": claim})
+                    asked = [query for query in self.server.queries() if query is not jobs_query]
+                    self.assertEqual({query["claim"] for query in asked}, {claim})
                     self.server.requests.clear()
 
     async def test_opens_at_a_closed_claim_selected_in_jobs(self) -> None:

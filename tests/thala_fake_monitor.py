@@ -114,6 +114,15 @@ def notification(cursor: int, kind: str = "next_step_changed", claim: str | None
     }
 
 
+#: 有值但 ``table_rows`` 不傳回的儲存格（BLOB、過大的文字、不公開的欄位）。
+OMITTED = object()
+
+
+def table(columns: str, *rows: tuple[Any, ...]) -> dict[str, Any]:
+    """一張合成的資料表：欄名以空白分隔；列由舊到新，rowid 從 1 起。"""
+    return {"columns": columns.split(), "rows": list(rows)}
+
+
 @dataclass
 class FakeMonitorState:
     protocol: int = 3
@@ -132,6 +141,8 @@ class FakeMonitorState:
     progress: dict[str, Any] = field(default_factory=dict)
     doctor: dict[str, Any] = field(default_factory=doctor_view)
     degraded: bool = False
+    #: 表名 → ``table(...)``；None 表示還不認得 ``tables``／``table_rows`` 的 Thala。
+    tables: dict[str, dict[str, Any]] | None = None
 
     def add_notification(self, kind: str = "next_step_changed", claim: str | None = "claim-a") -> int:
         self.high_water += 1
@@ -168,6 +179,27 @@ class FakeMonitorState:
         if page and len(rows) > len(page):
             body["next"] = dict(zip(("closure_unix", "closure_seq"), position(page[-1])))
         return {"recent_closures": body}
+
+    def table_rows(self, query: dict[str, Any]) -> dict[str, Any]:
+        """照 server 的 ``table_rows.rs``：rowid 由大到小、每頁最多 100 列，還有更舊的才帶 ``next``。"""
+        found = (self.tables or {}).get(query["table"])
+        condition, before = query.get("filter") or {}, query.get("before")
+        if found is None or not set(condition) <= set(found["columns"]):
+            return {"error": "not_found"}
+        if not {type(value) for value in condition.values()} <= {str, int, type(None)}:
+            return {"error": "malformed"}
+        rows = []
+        for rowid, values in reversed(list(enumerate(found["rows"], 1))):
+            cells = dict(zip(found["columns"], values))
+            if (before is None or rowid < before) and all(cells[key] == value for key, value in condition.items()):
+                row: dict[str, Any] = {"rowid": rowid, "values": [None if cell is OMITTED else cell for cell in values]}
+                omitted = [key for key, cell in cells.items() if cell is OMITTED]
+                rows.append({**row, "omitted": omitted} if omitted else row)
+        page = rows[: min(query["limit"], 100)]
+        body = {"table": query["table"], "columns": found["columns"], "rows": page}
+        if page and len(rows) > len(page):
+            body["next"] = page[-1]["rowid"]
+        return {"table_rows": body}
 
     def next_step(self, claim: str) -> dict[str, Any]:
         """DerivedViewRecord：與 status 同一份 view，另帶詢問與進度。"""
@@ -307,6 +339,15 @@ class FakeMonitorServer:
             return state.recent_closures(int(query.get("limit", 0)), query.get("before"))
         if name == "next_step":
             return state.next_step(query.get("claim"))
+        if name == "tables" and state.tables is not None:
+            return {
+                "tables": [
+                    {"name": key, "rows": len(item["rows"]), "columns": item["columns"]}
+                    for key, item in sorted(state.tables.items())
+                ]
+            }
+        if name == "table_rows" and state.tables is not None:
+            return state.table_rows(query)
         return {"error": "malformed"}
 
 

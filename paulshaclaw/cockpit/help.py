@@ -66,8 +66,8 @@ class HelpModal(ModalScreen[None]):
                 "JOBS 以 claim 為中心，背景輪詢 thala monitor（唯讀）；展開看",
                 "job 的 stage／persona／agent_model 與 thala 給的原因。",
                 "JOBS 只列未結案與最近結案的 claim，其餘在 Thala 瀏覽器：",
-                "執行環境、診斷、待回答、所有 claim 與回覆提到的 job，展開才",
-                "查詢。JOBS 游標停在 claim 上時直接開到該 claim。",
+                "執行環境、診斷、待回答、所有 claim、每次 job 與資料表，展開",
+                "才查詢。JOBS 游標停在 claim 上時直接開到該 claim。",
                 "t（舊 manager tick）已停用、不送任何請求。",
                 "active slot 不會用其他 session 的相同幾何來猜測。",
             ]

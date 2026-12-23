@@ -13,7 +13,7 @@
   為 tag 的 snake_case）、``MonitorReply``／``MonitorError``（外部 tag）。
 
 consumer 只送查詢（status、decision_queue、next_step、inspect、events、
-recent_closures、runtime_status、doctor），本模組沒有任何寫入請求。回覆一律寬鬆
+recent_closures、runtime_status、doctor、tables、table_rows），本模組沒有任何寫入請求。回覆一律寬鬆
 解析：未知欄位與未知 enum 變體保留原值、不視為錯誤（M6 §5.3、paulshaclaw#393）。
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 #: client 送出的最高協定版本（thala 要求完全相等；M6 以 3 為準）。
 PROTOCOL = 3
@@ -38,6 +38,10 @@ MAX_JSON_LINE = 4 * 1024 * 1024
 REPLY_TOO_LARGE = "thala monitor 回覆過大（超過 4 MiB 單行上限）"
 #: 單一請求逾時秒數（client.rs 的 CLIENT_REQUEST_TIMEOUT）。
 DEFAULT_TIMEOUT_SECONDS = 5.0
+#: 一次送出的查詢數上限；全部送完才開始收，太多會讓兩邊都卡在寫入。
+MAX_PIPELINE = 100
+#: ``table_rows`` 每頁筆數，也是 thala 的上限。
+ROWS_PER_PAGE = 100
 
 #: consumer socket 路徑的設定（docs/runbook/monitor-consumer.md 的「consumer 使用的端點」）。
 SOCKET_ENV = "PSC_THALA_CONSUMER_SOCKET"
@@ -142,6 +146,10 @@ class NotFound(MonitorReplyError):
 class Malformed(MonitorReplyError):
     def __init__(self, payload: object = None) -> None:
         super().__init__("malformed", payload)
+
+
+class TableQueryFailed(Malformed):
+    """``tables``／``table_rows`` 回 ``malformed``：舊版 thala 不認得這兩個查詢，新版則是讀取失敗；回覆分不出來。"""
 
 
 class ViewUnavailable(MonitorReplyError):
@@ -532,6 +540,44 @@ class ClosuresPage:
 
 
 @dataclass(frozen=True)
+class TableInfo:
+    name: str
+    rows: int
+    columns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TableRow:
+    rowid: int
+    #: 欄名 → 值；NULL 與 ``omitted`` 的欄都是 None。
+    values: Mapping[str, Any]
+    #: 有值，但 thala 沒有傳回的欄。
+    omitted: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TablePage:
+    rows: tuple[TableRow, ...]
+    #: 還有更舊的列時，下一頁的 ``before``。
+    next: int | None
+
+    @classmethod
+    def parse(cls, value: object) -> "TablePage":
+        body = _map(value)
+        columns = [_str(name) for name in _list(body.get("columns"))]
+        rows = tuple(
+            TableRow(
+                rowid=row["rowid"],
+                values=dict(zip(columns, _list(row.get("values")))),
+                omitted=tuple(_str(name) for name in _list(row.get("omitted"))),
+            )
+            for row in map(_map, _list(body.get("rows")))
+            if _int(row.get("rowid")) is not None
+        )
+        return cls(rows=rows, next=_int(body.get("next")))
+
+
+@dataclass(frozen=True)
 class JobDetail:
     ref: JobRef
     stage: str | None
@@ -654,18 +700,23 @@ class MonitorSession:
             return None
         return self.deadline - self._clock()
 
-    def _exchange(self, query: Mapping[str, object], protocol: int) -> object:
-        request = {"protocol": protocol, "query": dict(query)}
-        payload = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-        if len(payload) > MAX_JSON_LINE:
+    def _exchange(self, queries: Sequence[Mapping[str, object]], protocol: int) -> list[object]:
+        payloads = [
+            json.dumps({"protocol": protocol, "query": dict(query)}, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            + b"\n"
+            for query in queries
+        ]
+        if any(len(payload) > MAX_JSON_LINE for payload in payloads):
             raise ThalaMonitorError("monitor request exceeds 4 MiB")
         deadline = self._clock() + self._timeout
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
         try:
-            self._send_line(payload, deadline)
-            self.requests_sent += 1
-            line = self._read_line(deadline)
+            self._send_line(b"".join(payloads), deadline)
+            self.requests_sent += len(payloads)
+            lines = [self._read_line(deadline) for _ in payloads]
         except ThalaUnavailable:
             self._broken = True
             raise
@@ -676,7 +727,7 @@ class MonitorSession:
             self._broken = True
             raise ThalaUnavailable(f"thala monitor 連線錯誤：{exc.__class__.__name__}") from exc
         try:
-            return json.loads(line.decode("utf-8"))
+            return [json.loads(line.decode("utf-8")) for line in lines]
         except (UnicodeDecodeError, ValueError) as exc:
             self._broken = True
             raise ThalaUnavailable("thala monitor 回覆不是 JSON") from exc
@@ -691,7 +742,7 @@ class MonitorSession:
         if self._broken:
             raise ThalaUnavailable("thala monitor 連線已中斷")
         attempted = self.protocol
-        reply = self._exchange(query, attempted)
+        (reply,) = self._exchange([query], attempted)
         kind, body = self._split(reply)
         if kind == "error":
             error = _decode_error(body)
@@ -700,7 +751,7 @@ class MonitorSession:
                 if supported is None or supported not in self.supported_protocols or supported == attempted:
                     raise IncompatibleProtocol(supported, attempted)
                 self.protocol = supported
-                reply = self._exchange(query, supported)
+                (reply,) = self._exchange([query], supported)
                 kind, body = self._split(reply)
                 if kind == "error":
                     retry_error = _decode_error(body)
@@ -712,6 +763,25 @@ class MonitorSession:
         if kind != expect:
             raise UnexpectedReply(f"thala monitor 回覆種類 {kind or '--'}，預期 {expect}")
         return body
+
+    def request_all(self, queries: Sequence[Mapping[str, object]], expect: str) -> list[object]:
+        """一次送出多個查詢，再依序收回覆；失敗的查詢以例外物件放在原位，不影響其他查詢。
+
+        server 沒有待讀的請求時會睡 10 毫秒再看（server.rs 的 ``IO_POLL_INTERVAL``），所以逐一往返時每個
+        查詢至少要 10 毫秒；事先送到的請求則會接著處理（實測 30 個查詢由 307 毫秒降為 5 毫秒）。
+        """
+        if self._broken:
+            raise ThalaUnavailable("thala monitor 連線已中斷")
+        results: list[object] = []
+        for at in range(0, len(queries), MAX_PIPELINE):
+            for kind, body in map(self._split, self._exchange(queries[at : at + MAX_PIPELINE], self.protocol)):
+                if kind == "error":
+                    results.append(_decode_error(body))
+                elif kind != expect:
+                    results.append(UnexpectedReply(f"thala monitor 回覆種類 {kind or '--'}，預期 {expect}"))
+                else:
+                    results.append(body)
+        return results
 
     @staticmethod
     def _split(reply: object) -> tuple[str, object]:
@@ -802,6 +872,34 @@ class MonitorSession:
             next=(next_unix, next_seq) if next_unix is not None and next_seq is not None else None,
         )
 
+    def tables(self) -> tuple[TableInfo, ...]:
+        """所有資料表的欄名與筆數。表名與欄名是 thala 的內部 schema，會隨版本改變。"""
+        try:
+            body = self.request({"query": "tables"}, "tables")
+        except Malformed as exc:
+            raise TableQueryFailed(exc.payload) from exc
+        return tuple(
+            TableInfo(_str(item.get("name")), _int(item.get("rows")) or 0, tuple(map(_str, _list(item.get("columns")))))
+            for item in map(_map, _list(body))
+        )
+
+    def table_rows(
+        self, wanted: Sequence[tuple[str, Mapping[str, object]]], before: int | None = None, limit: int = ROWS_PER_PAGE
+    ) -> list["TablePage | ThalaMonitorError"]:
+        """每個 ``(表名, 條件)`` 一頁，新到舊；各欄條件要全部符合，None 比對 NULL。查詢失敗的以例外物件放在原位。"""
+        queries = [
+            {"query": "table_rows", "table": table, "filter": dict(condition), "before": before, "limit": limit}
+            for table, condition in wanted
+        ]
+        return [
+            TableQueryFailed(reply.payload)
+            if isinstance(reply, Malformed)
+            else reply
+            if isinstance(reply, ThalaMonitorError)
+            else TablePage.parse(reply)
+            for reply in self.request_all(queries, "table_rows")
+        ]
+
 
 _REPLY_KINDS = (
     "status",
@@ -814,6 +912,8 @@ _REPLY_KINDS = (
     "event",
     "runtime_status",
     "doctor",
+    "tables",
+    "table_rows",
 )
 
 
