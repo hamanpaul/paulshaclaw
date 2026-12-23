@@ -210,7 +210,7 @@ pipx 會自建隔離 venv 並把 `paulshaclaw`／`psc` 露出到 `~/.local/bin`�
 
 - **二擇一、後起的為主**：兩者共用同一把 start lock，新啟動的那套會先停掉既有的（process 持有者送 SIGTERM、systemd 持有者走 `systemctl --user stop`），**停不掉即 fail-closed** 明確報告、絕不兩套並存。接管邊界僅及操作面自身行程與 units，不波及 hippo 或其他平面的常駐服務。
 - 與 `psc` 的區隔：`psc <子命令>` 是相容用的 **dispatcher**（coordinator/deck/monitor 已於 Thala M6 退役，只印指引），`paulshaclaw` 是 operator shell 的**啟動入口**。唯一交集是 **`psc` 不帶參數＝`paulshaclaw up`**（#357，短名直接啟動）；`down`／`status`／`--no-cockpit` 仍只有 `paulshaclaw` 有。
-- **子服務起不來時**：Telegram 只設定一半，或 listener 沒有在期限內就緒（預設 40 秒），`paulshaclaw` 印出原因後以 exit 1 結束，不啟動 cockpit。dream 與 cost 提早退出不影響啟動，也不會印警告，只能從 `~/.agents/log/` 的 `dream.log`、`cost.log` 看到。Thala 不可用時 cockpit JOBS 顯示 degraded，不影響啟動。
+- **子服務起不來時**：Telegram 只設定一半，或 listener 沒有在期限內就緒（預設 40 秒），`paulshaclaw` 印出原因後以 exit 1 結束，不啟動 cockpit。dream 與 cost 提早退出不影響啟動，也不會印警告，只能從 `~/.agents/log/` 裡各自的 log 看到。Thala 不可用時 cockpit JOBS 顯示 degraded，不影響啟動。
 - **Cockpit Work Panes**：前景 Claude、Codex、Copilot、pi 與 agy 會顯示統一的 `[agent] 任務標題`；沒有可用標題時顯示 `[agent] 工作目錄`。shell／Node wrapper 透過同一 tty 的前景 process group 辨識，背景 agent 不會把一般 pane 誤標。每次 refresh 與 minicom 共用一次有 timeout 的行程掃描；查詢失敗時保留既有摘要與直接回報的 agent 名稱，不讀取 pane 內容或私人任務紀錄。
 
 ### B. 開發安裝（clone + editable install）
