@@ -11,7 +11,8 @@ Thala 負責，cockpit 與 bot 只經唯讀 consumer socket 查詢（paulshaclaw
 版本 pin：全程使用 `sys.executable` 與安裝 venv 內的套件，不讀 repo 工作樹。
 subprocess 預設 close_fds=True，子程序不繼承 lock fd。
 
-子服務啟動失敗＝degraded 啟動：記錄警告並繼續起 cockpit，不 fail-closed（#346）。
+Telegram 只設定一半或未在期限內就緒＝fail-closed：印出原因、exit 1，不起 cockpit。
+dream／cost 提早退出不擋啟動、也不印警告，只看得到各自的 log。
 """
 from __future__ import annotations
 
@@ -119,23 +120,10 @@ def apply_stage8_footer() -> None:
 
 
 class Supervisor:
-    def __init__(self, *, no_cockpit: bool = False) -> None:
-        self.no_cockpit = no_cockpit
+    def __init__(self) -> None:
         self.children: dict[str, subprocess.Popen] = {}
         self.held_lock: lock_mod.HeldLock | None = None
-        self.degraded: list[str] = []
         self._shutdown_done = False
-
-    def _note_degraded(self, message: str, *, log_name: str) -> None:
-        """記一筆 degraded 啟動警告：不 fail-closed，印出訊息與對應 log 路徑（#346）。"""
-        self.degraded.append(message)
-        log_path = paths.log_root() / log_name
-        continuation = (
-            "operator shell 仍常駐前景（--no-cockpit）"
-            if self.no_cockpit
-            else "cockpit 仍照常啟動"
-        )
-        print(f"{message}（{continuation}；詳見 {log_path}）", file=sys.stderr)
 
     # -- 啟動步驟 -----------------------------------------------------------
 
@@ -270,21 +258,8 @@ class Supervisor:
             self.held_lock = None
 
 
-def _print_degraded_summary(supervisor: Supervisor) -> None:
-    """收尾摘要：cockpit 全螢幕 TUI 會蓋掉啟動時印過的警告，結束後再印一次（#346）。
-
-    涵蓋正常 `q` 離開、SIGTERM 接管（SystemExit）、degrade 之後才發生的
-    SupervisorError 三種結束路徑——故放在 `run()` 的 `finally`。
-    """
-    if not supervisor.degraded:
-        return
-    print("本次為 degraded 啟動：", file=sys.stderr)
-    for message in supervisor.degraded:
-        print(f"- {message}", file=sys.stderr)
-
-
 def run(*, no_cockpit: bool = False) -> int:
-    supervisor = Supervisor(no_cockpit=no_cockpit)
+    supervisor = Supervisor()
 
     def _on_term(signum: int, _frame: object) -> None:
         raise SystemExit(128 + signum)
@@ -319,4 +294,3 @@ def run(*, no_cockpit: bool = False) -> int:
         return code
     finally:
         supervisor.shutdown()
-        _print_degraded_summary(supervisor)

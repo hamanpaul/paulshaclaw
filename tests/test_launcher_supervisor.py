@@ -1,4 +1,4 @@
-"""launcher.supervisor 單元測試（#288 A 節、#346 degraded 啟動、Thala M6 WP-C9）。"""
+"""launcher.supervisor 單元測試（#288 A 節、Thala M6 WP-C9）。"""
 from __future__ import annotations
 
 import inspect
@@ -76,44 +76,64 @@ def test_run_spawns_only_operator_services_and_launches_cockpit(tmp_path: Path, 
     assert all("manager_daemon" not in " ".join(cmd) for cmd in spawned)
 
 
-def test_run_prints_degraded_summary_when_cockpit_is_terminated(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    """#346: SIGTERM 接管時 run_cockpit 走 SystemExit(143)，degraded 摘要仍要印出來。"""
+def _spawn_exited_children(monkeypatch) -> list[str]:
+    """讓每個子服務一 spawn 就已退出；回傳依序啟動過的服務名稱。"""
+    spawned: list[str] = []
+
+    def fake_spawn(self, name, cmd, *, log_name, extra_env=None):
+        spawned.append(name)
+        child = _FakePopen()
+        self.children[name] = child
+        return child
+
+    monkeypatch.setattr(supervisor.Supervisor, "_spawn_service", fake_spawn)
+    return spawned
+
+
+def test_run_returns_signal_exit_code_when_cockpit_is_terminated(tmp_path: Path, monkeypatch) -> None:
+    """SIGTERM 接管時 run_cockpit 走 SystemExit(143)，結束碼原樣回傳。"""
     _stub_startup(monkeypatch, tmp_path)
-    monkeypatch.setattr(supervisor.Supervisor, "start_cost_loop", lambda self: None)
-
-    def degraded_dream(self) -> None:
-        self._note_degraded("dream loop exited before startup", log_name="dream.log")
-
-    monkeypatch.setattr(supervisor.Supervisor, "start_dream", degraded_dream)
+    _spawn_exited_children(monkeypatch)
 
     def fake_run_cockpit(self) -> int:
         raise SystemExit(143)
 
     monkeypatch.setattr(supervisor.Supervisor, "run_cockpit", fake_run_cockpit)
 
-    exit_code = supervisor.run()
-
-    assert exit_code == 143
-    err = capsys.readouterr().err
-    assert "本次為 degraded 啟動" in err
-    assert "dream loop exited before startup" in err
+    assert supervisor.run() == 143
 
 
-def test_note_degraded_message_reflects_no_cockpit_mode(
+def test_run_fails_closed_without_cockpit_when_telegram_is_not_ready(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """#346 對抗審查 MINOR3：--no-cockpit 下訊息不得宣稱 cockpit 仍會啟動。"""
-    agents_root = tmp_path / "agents"
-    monkeypatch.setenv("PSC_AGENTS_ROOT", str(agents_root))
+    """README §A：Telegram 未就緒＝印出原因、exit 1，不起 cockpit。"""
+    _stub_startup(monkeypatch, tmp_path)
+    monkeypatch.setattr(supervisor, "telegram_gate", lambda: True)
+    monkeypatch.setenv("PSC_RUN_ROOT", str(tmp_path / "run"))
+    spawned = _spawn_exited_children(monkeypatch)
+    cockpit_calls: list[bool] = []
+    monkeypatch.setattr(supervisor.Supervisor, "run_cockpit", lambda self: cockpit_calls.append(True) or 0)
 
-    sup = supervisor.Supervisor(no_cockpit=True)
-    sup._note_degraded("test message", log_name="dream.log")
+    assert supervisor.run() == 1
 
-    err = capsys.readouterr().err
-    assert "--no-cockpit" in err
-    assert "cockpit 仍照常啟動" not in err
+    assert spawned[-1] == "telegram"
+    assert cockpit_calls == []
+    assert "telegram listener exited before ready" in capsys.readouterr().err
+
+
+def test_run_starts_cockpit_when_dream_and_cost_exit_early(tmp_path: Path, monkeypatch, capsys) -> None:
+    """README §A：dream／cost 提早退出不擋啟動、不印警告，只看得到各自的 log。"""
+    _stub_startup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TMUX", "/tmp/tmux-test,1,0")
+    spawned = _spawn_exited_children(monkeypatch)
+    cockpit_calls: list[bool] = []
+    monkeypatch.setattr(supervisor.Supervisor, "run_cockpit", lambda self: cockpit_calls.append(True) or 0)
+
+    assert supervisor.run() == 0
+
+    assert spawned == ["cost", "dream"]
+    assert cockpit_calls == [True]
+    assert capsys.readouterr().err == ""
 
 
 def test_shutdown_terminates_children_and_releases_lock(tmp_path: Path, monkeypatch) -> None:
