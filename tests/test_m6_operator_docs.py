@@ -41,6 +41,8 @@ def test_readme_tells_existing_machines_to_disable_the_legacy_units() -> None:
     )
     assert disable in section
     assert f"pip uninstall {LEGACY_DIST}" in section
+    # pipx 裝的 paulshaclaw：舊套件在它自己的 venv 裡，`pipx uninstall` 移除不到。
+    assert f"pipx runpip paulshaclaw uninstall {LEGACY_DIST}" in section
     # 先停 units 再移除套件，否則 timer 會一直重試已不存在的模組。
     assert section.index(disable) < section.index(f"pip uninstall {LEGACY_DIST}")
 

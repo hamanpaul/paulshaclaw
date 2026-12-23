@@ -177,6 +177,7 @@ step 4 的 `pip install` **非零就停**，不要往下走：先 `ls ~/.venv-pa
 ```bash
 sudo apt install pipx git && pipx ensurepath        # pipx 本身；ensurepath 後開新 shell 才看得到 ~/.local/bin
 pipx install paulshaclaw-X.Y.Z-py3-none-any.whl   # 之後任何目錄直接打 paulshaclaw / psc
+# 從 Thala M6 前的版本升級（手動 venv 亦同）：先做 §D，更新不會停用舊的 cortex units，也不會移除 paulsha-cortex
 # 更新時先下載並驗證新 release wheel，再明確替換：
 pipx install --force paulshaclaw-X.Y.Z-py3-none-any.whl
 ```
@@ -266,8 +267,12 @@ units。新版不再管理這些 units，也**不會替你停用**：放著不�
    ```bash
    .venv/bin/python -m pip uninstall paulsha-cortex                    # §B 的 repo .venv
    ~/.venv-paulshaclaw/bin/python -m pip uninstall paulsha-cortex      # §A 的手動 venv
+   pipx runpip paulshaclaw uninstall paulsha-cortex                    # §A 的 pipx 安裝（paulshaclaw 自己的 venv）
    pipx uninstall paulsha-cortex                                       # 另外用 pipx 裝過 cortex CLI
    ```
+
+   若步驟 1 決定保留那組 units，不要移除它們使用的 cortex 安裝（`cortex-manager.env` 的 `PY` 就是它們用的
+   Python，通常屬於 pipx 裝的 cortex CLI），否則 units 下次啟動就會失敗；只清掉其他 venv 裡的套件。
 
 3. 依 §B 刷新 repo `.venv`（或依 §A 換裝新 wheel）、依 paulsha-hippo 文件安裝記憶平面，並依 §E 讓
    paulshaclaw 連上 Thala 的 consumer socket。
@@ -280,14 +285,17 @@ cockpit JOBS 與 Telegram `/manager status` 透過 Thala 的**唯讀 consumer so
 JSON 請求／回覆）查詢；不讀 Thala 的 SQLite、不送任何寫入。
 
 **Thala 版本需求**：必須是支援 monitor 協定 3、且提供唯讀 consumer socket 的版本；較早的 Thala 沒有這個
-socket，cockpit JOBS 與 `/manager status` 就查不到狀態（operator shell 其餘功能不受影響）。socket 與它的
-consumer 群組由 Thala 部署端設定，執行 paulshaclaw 的帳號必須加入該群組。
+socket，cockpit JOBS 與 `/manager status` 就查不到狀態（operator shell 其餘功能不受影響）。截至 2026-12-23，
+paulsha-thala 的 `main`（`d5546dd`）與 `v0.0.1` 都還是協定 2，**尚未包含**這個 socket；安裝前先確認該版本的
+runbook 目錄有 `monitor-consumer.md`，群組與 socket 的建立方式也在那份 runbook。socket 與它的 consumer 群組由
+Thala 部署端設定，執行 paulshaclaw 的帳號必須加入該群組。
 
 | 環境變數 | 說明 |
 |---|---|
 | `PSC_THALA_CONSUMER_SOCKET` | consumer socket 路徑。直接部署：UID 模式 `/run/thala-<instance>/consumer/monitor.sock`、同 UID 模式 `R/consumer/monitor.sock` |
 | `THALA_HOST_ROOT` | 容器部署且未設上一項時，使用 `${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock`（bind mount 的 consumer socket） |
 | `PSC_THALA_POLL_SECONDS` | cockpit 背景輪詢間隔，預設與最小值皆為 30 秒，上限 3600 秒 |
+| `PSC_THALA_STATUS_DEADLINE_SECONDS` | Telegram `/manager status` 查詢 Thala 的整體期限，預設 3 秒，上限 30 秒 |
 | `PSC_THALA_CURSOR_PATH` | 事件 cursor 與 DB／runtime 身分的保存位置，預設 `~/.agents/state/thala-consumer/cockpit-cursor.json` |
 
 未設定或連不上時，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded，不會當掉；協定版本不符時顯示不相容。
@@ -305,7 +313,7 @@ cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 
 - `psc coordinator ...` / `psc deck ...` / `psc monitor ...`：已於 Thala M6 退役，只印替代做法（cockpit JOBS、`/manager status`）。
 - `psc memory ...`：印出已遷移至 `paulsha-hippo` 的指引。
 - [`scripts/start.sh`](./scripts/start.sh)：串起 bot、cost footer、dream 與 cockpit 所需的 operator shell 行為；不管理任何編排平面服務。
-- Telegram：`/manager status` 查 Thala（open claim 數、待回答、執行中的 job）；`/manager tick` 與 `/dispatch <task_id>` 已停用（`/dispatch %<pane> <訊息>` 照常轉送到 tmux pane）。
+- Telegram：`/manager status` 查 Thala（open claim 數、待回答、需處理、執行中的 job）；`/manager tick` 與 `/dispatch <task_id>` 已停用（`/dispatch %<pane> <訊息>` 照常轉送到 tmux pane）。
 - **bot 主動告警**（掛在 listener 既有的 polling 迴圈，不另起常駐進程；只通知、不做容量治理）：
   - bro-queue 積壓超過 `PSC_BRO_QUEUE_ALERT_THRESHOLD_SECONDS`（預設 600 秒）未消化時告警（#275）。
   - 主機 `MemAvailable` 低於 `PSC_MEM_ALERT_LOW_MB`（預設 3072）時告警一次，附 RSS 用量前幾名（依程序名稱彙總）；回到 `PSC_MEM_ALERT_RECOVER_MB`（預設 4096）以上送恢復通知。`PSC_MEM_ALERT_DISABLED=1` 關閉（#379）。
