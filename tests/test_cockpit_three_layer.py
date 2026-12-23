@@ -229,7 +229,7 @@ class DoubleClickTests(unittest.TestCase):
         self.assertEqual(len(self.actions.swaps()), n)
 
     def test_blocked_modal_prevents_swap(self):
-        with patch.object(self.app, "_help_modal_open", return_value=True):
+        with patch.object(self.app, "_background_actions_blocked", return_value=True):
             self.click("%2")
             self.clock.now += 0.1
             self.click("%2")
