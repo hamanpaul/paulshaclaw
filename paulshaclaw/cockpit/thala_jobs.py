@@ -16,6 +16,7 @@ from __future__ import annotations
 from paulshaclaw.thala.view import (
     MARK_ANSWER_PENDING,
     MARK_AWAITING_ANSWER,
+    MARK_BLOCKED,
     MARK_LAUNCH_REFUSED,
     MARK_LAUNCH_REFUSED_HISTORY,
     MARK_NEEDS_CANCEL,
@@ -52,6 +53,7 @@ _NEUTRAL = "#64748B"
 _MARK_COLORS: dict[str, str] = {
     MARK_AWAITING_ANSWER: _WAIT_CONFIRM,
     MARK_NEEDS_CANCEL: _BROKE,
+    MARK_BLOCKED: _BROKE,
     MARK_RUNNING: _WORKING,
     MARK_PENDING_LAUNCH: _WAIT_START,
     MARK_LAUNCH_REFUSED: _BROKE,
@@ -73,13 +75,15 @@ _SEPARATOR = " · "
 
 
 def claim_color(claim: ClaimView) -> str:
-    """claim 主列 glyph 顏色：等人＞受阻＞執行中＞其他；已結案灰。"""
+    """claim 主列 glyph 顏色：需 cancel／啟動受阻＞等回答＞受阻＞執行中＞其他；已結案灰。"""
     if claim.closed:
         return _FINISHED
     if MARK_NEEDS_CANCEL in claim.marks or MARK_LAUNCH_REFUSED in claim.marks:
         return _BROKE
-    if claim.needs_attention or MARK_ANSWER_PENDING in claim.marks:
+    if claim.awaiting_answer or MARK_ANSWER_PENDING in claim.marks:
         return _WAIT_CONFIRM
+    if MARK_BLOCKED in claim.marks:
+        return _BROKE
     if claim.is_running:
         return _WORKING
     return _WAIT_START
@@ -242,8 +246,10 @@ def jobs_border(view: JobsView) -> tuple[str, str]:
     if view.available:
         open_count = view.open_count if view.open_count is not None else MISSING
         parts = [f"{open_count} open"]
-        if view.attention_count:
-            parts.append(f"{view.attention_count} 待回答")
+        if view.awaiting_count:
+            parts.append(f"{view.awaiting_count} 待回答")
+        if view.handling_count:
+            parts.append(f"{view.handling_count} 需處理")
         if view.running_count:
             parts.append(f"{view.running_count} 執行中")
         subtitle = "thala" if view.open_count_source == "thala" else "thala · 本頁計數"

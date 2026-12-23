@@ -912,3 +912,110 @@ def test_stop_cancels_a_pending_start():
 def test_poll_interval_is_always_finite_and_bounded(raw, expected):
     env = {} if raw is None else {INTERVAL_ENV: raw}
     assert interval_from_env(env) == expected
+
+
+# -- 受阻標記與標題計數（終審 #4、#7） ------------------------------------------------
+
+ISOLATION_INCIDENT = {"isolation_incident": {"job": {"job": "job-1", "attempt": 1}, "kind": "k"}}
+
+
+def _blocked(claim, *reasons, **overrides):
+    return claim_status(claim, rendered={"actions": ["目前受阻"], "blocked_reasons": list(reasons)}, **overrides)
+
+
+def _status_line(view, claim_id):
+    from paulshaclaw.thala.view import format_status_text
+
+    return next(line for line in format_status_text(view).splitlines() if line.startswith(f"- {claim_id} "))
+
+
+@pytest.mark.parametrize(
+    ("reason", "mark"),
+    [
+        ({"retry_exhausted": "build"}, "需 cancel 或調整授權"),
+        ({"adversarial_review_exhausted": {"rounds": 4}}, "需 cancel 或調整授權"),
+        (ISOLATION_INCIDENT, "受阻"),
+        # 「衝突後 builder 未產生變更」只能靠診斷文字辨識（#393 不准），所以給一般標記。
+        ({"no_legal_path": {"diagnostics": [{"resource_policy": "x"}]}}, "受阻"),
+        ("no_eligible_agent_model", "受阻"),
+        ({"brand_new_reason": {"a": 1}}, "受阻"),
+        ({"odd": 1, "shape": 2}, "受阻"),
+    ],
+)
+def test_every_blocked_open_claim_is_marked_coloured_and_sorted_first(reason, mark):
+    from paulshaclaw.cockpit.thala_jobs import claim_color
+
+    view = jobs_view_from([claim_status("claim-ok"), _blocked("claim-stuck", reason)])
+    assert [claim.claim for claim in view.claims] == ["claim-stuck", "claim-ok"]
+    stuck, ordinary = view.claims
+    assert stuck.marks == (mark,) and ordinary.marks == ()
+    assert stuck.needs_attention and not ordinary.needs_attention
+    assert claim_color(stuck) == "#EF4444" != claim_color(ordinary)
+    segments = build_claim_nodes(view, 120)[0].segments
+    assert (f"[{mark}] ", "#EF4444") in segments
+    assert f"[{mark}]" in _status_line(view, "claim-stuck")
+    # 沒有可回答的詢問：標題不得說成「待回答」，且與狀態文字一致。
+    assert jobs_border(view)[0] == "JOBS · 2 open · 1 需處理"
+    from paulshaclaw.thala.view import format_status_text
+
+    assert "待回答 0 · 需處理 1 ·" in format_status_text(view)
+
+
+def test_blocked_claim_with_an_offered_question_counts_as_awaiting_answer_only():
+    """一般受阻且 thala 提供 resolve_blocked 詢問：回答就能處理，不重複算進「需處理」。"""
+    from paulshaclaw.cockpit.thala_jobs import claim_color
+    from paulshaclaw.thala.view import format_status_text
+
+    reason = {"no_legal_path": {"diagnostics": []}}
+    view = jobs_view_from(
+        [_blocked("claim-ask", reason), _blocked("claim-cancel", {"retry_exhausted": "verify"})],
+        [
+            ["claim-ask", {"resolve_blocked": reason}],
+            ["claim-ask", {"approve_child_claim": "child-a"}],
+        ],
+    )
+    asked = _claim(view, "claim-ask")
+    assert asked.marks == (MARK_AWAITING_ANSWER, "受阻")
+    assert claim_color(asked) == "#F97316"
+    assert jobs_border(view)[0] == "JOBS · 2 open · 1 待回答 · 1 需處理"
+    # 狀態文字用同一個 claim 數；題數不同時另外註明。
+    assert "待回答 1（2 題） · 需處理 1 ·" in format_status_text(view)
+
+
+def test_needs_cancel_claim_is_still_counted_when_it_also_has_another_question():
+    view = jobs_view_from(
+        [_blocked("claim-both", {"adversarial_review_exhausted": {"rounds": 4}})],
+        [["claim-both", {"approve_child_claim": "child-a"}]],
+    )
+    assert view.claims[0].marks == (MARK_AWAITING_ANSWER, MARK_NEEDS_CANCEL)
+    assert jobs_border(view)[0] == "JOBS · 1 open · 1 待回答 · 1 需處理"
+
+
+@pytest.mark.parametrize(
+    "closure", [{"done": {}}, {"reject": {"reason": "r", "decided_by": "cancel-1"}}, {"brand_new_closure": {}}]
+)
+def test_closed_claims_never_get_marks(closure):
+    """thala 的 done claim 常留著 no_legal_path；已結案的只顯示結案標籤，不標記也不計數。"""
+    view = jobs_view_from(
+        [
+            _blocked(
+                "claim-closed",
+                {"no_legal_path": {"diagnostics": []}},
+                {"retry_exhausted": "build"},
+                {"adversarial_review_exhausted": {"rounds": 4}},
+                ISOLATION_INCIDENT,
+                closure=closure,
+                view_stale=True,
+                pending_answers=1,
+                running_jobs=[{"job": "job-1", "attempt": 1}],
+            )
+        ],
+        [["claim-closed", {"resolve_blocked": {"retry_exhausted": "build"}}]],
+    )
+    claim = view.claims[0]
+    assert claim.marks == () and not claim.needs_attention
+    assert jobs_border(view)[0] == "JOBS · 0 open"
+    group = build_claim_nodes(view, 200)[0]
+    (row,) = group.children
+    text = "".join(part for part, _ in row.segments)
+    assert text.count("[") == 1 and f"[{claim.closure_label}]" in text

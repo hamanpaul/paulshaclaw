@@ -27,10 +27,15 @@ MARK_PENDING_LAUNCH = "等待啟動"
 MARK_LAUNCH_REFUSED = "啟動受阻"
 MARK_LAUNCH_REFUSED_HISTORY = "啟動受阻（歷史 attempt）"
 MARK_ANSWER_PENDING = "回答待處理"
-#: 重試已達上限：按 decide 解不開，需 cancel 或調整授權（#393；thala next_step.rs 的 RetryExhausted 註解）。
+#: 回答解不開，需 cancel 或調整授權（#393）；對應的 BlockedReason 見 _NEEDS_CANCEL_REASONS。
 MARK_NEEDS_CANCEL = "需 cancel 或調整授權"
+#: 其他受阻原因（含 isolation_incident 與未知變體）。
+MARK_BLOCKED = "受阻"
 MARK_VIEW_STALE = "view 落後"
 MARK_PROJECTION_ERROR = "投影錯誤"
+
+#: 次數只增不減、thala 也不提供詢問的 BlockedReason（thala projection.rs 的 question_is_offered）。
+_NEEDS_CANCEL_REASONS = frozenset({"retry_exhausted", "adversarial_review_exhausted"})
 
 #: 面板狀態。
 STATE_OK = "ok"
@@ -78,10 +83,17 @@ class ClaimView:
     projection_errors: tuple[str, ...] = ()
 
     @property
+    def awaiting_answer(self) -> bool:
+        return MARK_AWAITING_ANSWER in self.marks
+
+    @property
+    def needs_handling(self) -> bool:
+        """不是回答詢問就能處理：需 cancel／調整授權，或受阻但沒有可回答的詢問。"""
+        return MARK_NEEDS_CANCEL in self.marks or (MARK_BLOCKED in self.marks and not self.awaiting_answer)
+
+    @property
     def needs_attention(self) -> bool:
-        if self.closed:
-            return False
-        return MARK_AWAITING_ANSWER in self.marks or MARK_NEEDS_CANCEL in self.marks
+        return self.awaiting_answer or self.needs_handling
 
     @property
     def is_running(self) -> bool:
@@ -133,6 +145,15 @@ class JobsView:
     @property
     def running_count(self) -> int:
         return sum(1 for claim in self.claims if claim.is_running)
+
+    @property
+    def awaiting_count(self) -> int:
+        """有詢問等待回答的 claim 數（題數見 ``decision_count``）。"""
+        return sum(1 for claim in self.claims if claim.awaiting_answer)
+
+    @property
+    def handling_count(self) -> int:
+        return sum(1 for claim in self.claims if claim.needs_handling)
 
     @property
     def attention_count(self) -> int:
@@ -193,11 +214,11 @@ def build_claim_view(
     marks: list[str] = []
     if questions:
         marks.append(MARK_AWAITING_ANSWER)
-    retry_exhausted = any(item.retry_exhausted for item in questions) or any(
-        reason.kind == "retry_exhausted" for reason in status.blocked_reasons
-    )
-    if retry_exhausted:
+    blocked = {reason.kind for reason in status.blocked_reasons}
+    if blocked & _NEEDS_CANCEL_REASONS or any(item.blocked_reason in _NEEDS_CANCEL_REASONS for item in questions):
         marks.append(MARK_NEEDS_CANCEL)
+    if blocked - _NEEDS_CANCEL_REASONS:
+        marks.append(MARK_BLOCKED)
     if status.running_jobs:
         marks.append(MARK_RUNNING)
     if status.pending_launch:
@@ -213,6 +234,10 @@ def build_claim_view(
         marks.append(MARK_VIEW_STALE)
     if status.projection_errors:
         marks.append(MARK_PROJECTION_ERROR)
+    closed = status.closure is not None
+    if closed:
+        # 結案後 thala 仍保留最後的投影（例如 done 帶著 no_legal_path）；已結案的不標記，只顯示結案標籤。
+        marks.clear()
     closure_label = _closure_label(status)
     age = None
     if status.derived_unix is not None:
@@ -227,7 +252,7 @@ def build_claim_view(
         target_branch=status.target_branch or MISSING,
         issue=status.issue or MISSING,
         workflow_kind=status.workflow_kind or MISSING,
-        closed=status.closure is not None,
+        closed=closed,
         closure_label=closure_label,
         derived_unix=status.derived_unix,
         age_seconds=age,
@@ -314,10 +339,12 @@ def format_status_text(view: JobsView, *, max_claims: int = 20) -> str:
         lines.append(describe_state(view))
         return "\n".join(lines)
     identity = view.identity or RuntimeIdentity(None, None)
+    # 計數與 JOBS 標題一致，以 claim 為單位；題數不同（一個 claim 多題）時另外註明。
+    asked = f"（{view.decision_count} 題）" if view.decision_count != view.awaiting_count else ""
     lines.append(
         f"open: {view.open_count if view.open_count is not None else MISSING}"
         f"（{'thala 計數' if view.open_count_source == 'thala' else '本頁未結案數'}）"
-        f" · 待回答 {view.decision_count} · 執行中 {view.running_count}"
+        f" · 待回答 {view.awaiting_count}{asked} · 需處理 {view.handling_count} · 執行中 {view.running_count}"
     )
     lines.append(
         f"runtime: {identity.runtime_instance_id or MISSING} · db: {identity.db_identity or MISSING}"
