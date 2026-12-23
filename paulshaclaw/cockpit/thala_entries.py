@@ -1,7 +1,8 @@
 """Thala 瀏覽器（``m``）的節點內容：monitor 回覆 → ``Entry``。純函式，不碰 widget。
 
 - 欄位照 thala 給的順序逐項列出，認不得的欄位也列出；標籤只是摘要，完整內容在全文。
-- 有 ``load`` 的節點展開時才查詢；沒有子節點的列按 enter 看 ``text()`` 全文。
+- 有 ``load`` 的節點展開時才查詢；沒有子節點的列按 enter 看 ``text()`` 全文，或（``more``）載入下一頁。
+- 是否結案以 ``closure`` 為準，不看 ``closed``：退回與取消的 claim 在 view 裡仍是 ``closed: false``。
 """
 from __future__ import annotations
 
@@ -10,10 +11,21 @@ import re
 import time
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Callable, Mapping
+from typing import Callable, Iterator, Mapping
 
-from paulshaclaw.thala.monitor import MonitorSession
-from paulshaclaw.thala.view import MISSING
+from paulshaclaw.thala.monitor import (
+    ClaimStatus,
+    DecisionItem,
+    JobDetail,
+    JobRef,
+    MonitorReplyError,
+    MonitorSession,
+    ViewUnavailable,
+)
+from paulshaclaw.thala.poller import view_for_error
+from paulshaclaw.thala.view import MISSING, ClaimView, build_claim_view, build_jobs_view, describe_state
+
+from .thala_jobs import _row_marks
 
 #: 標籤只取這麼多字：比任何終端都寬，實際顯示時再依面板寬度截短。
 LABEL_LIMIT = 400
@@ -58,6 +70,8 @@ class Entry:
     children: tuple["Entry", ...] = ()
     #: 第一次展開（與按 r）時在背景執行緒查詢。
     load: Callable[[MonitorSession], "Loaded"] | None = None
+    #: 「載入更早」的列：按 enter 時查詢，結果接在同一層、取代這一列。
+    more: Callable[[MonitorSession], "Loaded"] | None = None
     text: Callable[[], str] | None = None
     expand: bool = False
 
@@ -70,6 +84,16 @@ class Loaded:
     note: str = ""
 
 
+def _compact(value: object) -> str | None:
+    """job 參照與模型併成一個詞；其他形狀回 None。"""
+    if isinstance(value, Mapping):
+        if value.keys() == {"job", "attempt"}:
+            return f"{value['job']}#{value['attempt']}"
+        if value.keys() == {"harness", "model"}:
+            return f"{value['harness']}/{value['model']}"
+    return None
+
+
 def brief(value: object, key: str = "") -> str:
     """一個值的單行摘要。"""
     if value is None:
@@ -80,19 +104,14 @@ def brief(value: object, key: str = "") -> str:
         return "true" if value else "false"
     if isinstance(value, int) and key.endswith("_unix") and 0 < value < 10**11:
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(value))
-    if isinstance(value, Mapping):
-        if value.keys() == {"job", "attempt"}:
-            return f"{value['job']}#{value['attempt']}"
-        if value.keys() == {"harness", "model"}:
-            return f"{value['harness']}/{value['model']}"
     if value in ({}, []):
         return "無"
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return _compact(value) or json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def summarize(value: object) -> str:
     """清單項目與物件的單行摘要；沒有值的欄位省略（全文仍看得到）。"""
-    if isinstance(value, Mapping) and value:
+    if isinstance(value, Mapping) and value and _compact(value) is None:
         return " · ".join(f"{key}={brief(item, key)}" for key, item in value.items() if item is not None) or MISSING
     if isinstance(value, list) and value:
         return " · ".join(map(brief, value))
@@ -121,6 +140,17 @@ def value_entry(key: str, value: object, names: Mapping[str, str] | None = None)
         children=children,
         text=partial(full_text, value),
     )
+
+
+def _unfolded(entry: Entry) -> Entry:
+    """載入後連同下層一起展開。"""
+    return replace(entry, expand=True, children=tuple(map(_unfolded, entry.children)))
+
+
+def error_text(exc: Exception) -> str:
+    """查詢失敗的一行說明。"""
+    text = describe_state(view_for_error(exc))
+    return f"{text}：{exc.reason}" if isinstance(exc, ViewUnavailable) and exc.reason else text
 
 
 def document_entries(data: Mapping[str, object], names: Mapping[str, str]) -> tuple[Entry, ...]:
@@ -202,6 +232,196 @@ def load_doctor(session: MonitorSession) -> Loaded:
         for entry in document_entries(data, DOCTOR_NAMES)
     )
     return Loaded(entries, f"{len(items) if isinstance(items, list) else MISSING} 項")
+
+
+# -- claim（status＋next_step） ------------------------------------------------
+
+CLAIM_NAMES = {
+    "closure": "結案",
+    "closure_unix": "結案時間",
+    "closure_seq": "結案序號",
+    "closed": "推導當下已結案（以 closure 為準）",
+    "questions": "待回答",
+    "progress": "進度",
+    "rendered": "推導結果",
+    "cost": "用量與成本",
+    "fallback": "選模紀錄",
+    "facts_seq": "推導依據的事實序號",
+    "derived_unix": "推導時間",
+    "view_stale": "推導後另有新事實",
+    "running_jobs": "執行中",
+    "pending_launch": "等待啟動",
+    "launch_refusals": "啟動受阻",
+    "pending_answers": "待處理的回答數",
+    "recent_answer_outcomes": "回答的處理結果",
+    "target_branch": "目標分支",
+    "parent": "上層 claim",
+    "root": "根 claim",
+}
+#: 結案後 view 仍留著當時的詢問（decision queue 不列），不能看起來像在等回答。
+STALE_QUESTIONS = "結案前的詢問（已失效）"
+#: 協定 3 沒有「某 claim 的全部 job」查詢；已結案的 claim 通常一個都不會提到，要說明清楚。
+JOBS_ARE_PARTIAL = "只含這份回覆提到的 job；Thala 目前沒有列出歷來 job 的查詢"
+#: 先列要看的，其餘照回覆的順序。
+_CLAIM_FIRST = ("closure", "questions", "progress", "rendered", "cost")
+
+
+def _claim_note(view: ClaimView, closure_unix: int | None = None) -> str:
+    """claim 列的次要文字；標記與 JOBS 相同。"""
+    marks = "".join(f"[{mark}] " for mark in _row_marks(view))
+    when = f"結案 {brief(closure_unix, 'closure_unix')}" if view.closed else view.freshness
+    identity = (part for part in (view.project, view.target_branch, view.issue) if part != MISSING)
+    return marks + " · ".join((*identity, when))
+
+
+def claim_entry(claim: str, note: str = "", known: Mapping[str, object] | None = None, expand: bool = False) -> Entry:
+    return Entry(key=claim, label=claim, note=note, load=partial(load_claim, claim=claim, known=known), expand=expand)
+
+
+def _job_refs(value: object) -> Iterator[JobRef]:
+    """回覆裡任何位置的 ``{job, attempt}``。"""
+    ref = JobRef.parse(value)
+    if ref is not None:
+        yield ref
+    if isinstance(value, Mapping):
+        value = list(value.values())
+    for item in value if isinstance(value, list) else ():
+        yield from _job_refs(item)
+
+
+def _job_entries(claim: str, view: ClaimView, data: Mapping[str, object]) -> tuple[Entry, ...]:
+    roles: dict[JobRef, list[str]] = {}
+    for job in view.jobs:
+        reasons = f"（{'、'.join(job.refusals)}）" if job.refusals else ""
+        roles.setdefault(job.ref, []).append(job.role_label + reasons)
+    for ref in _job_refs(data):
+        roles.setdefault(ref, [])
+    return tuple(
+        Entry(key=ref.label, label=ref.label, note="、".join(items), load=partial(load_job, claim=claim, ref=ref))
+        for ref, items in roles.items()
+    )
+
+
+def load_claim(session: MonitorSession, claim: str, known: Mapping[str, object] | None = None) -> Loaded:
+    """``status`` 與 ``next_step`` 合併成一份（重複的欄位出自同一份 view）。
+
+    ``known`` 是 ``recent_closures`` 已給的結案摘要：view 損壞或不存在時仍看得到結案內容。
+    """
+    data = dict(known or {})
+    problem: tuple[Entry, ...] = ()
+    try:
+        data.update(session.next_step(claim))  # 先查：中途結案的話，後查的 status 會帶 closure
+        for status in session.status(claim).claims:
+            data.update(status.raw)
+    except MonitorReplyError as exc:
+        if known is None:
+            raise
+        reason = error_text(exc)
+        problem = (Entry(key="!", label=f"⚠ 只有結案摘要：{reason}", text=lambda: reason),)
+    status = ClaimStatus.parse({**data, "claim": claim})
+    closed = status.closure is not None
+    raw_questions = data.get("questions")
+    questions = tuple(DecisionItem.parse([claim, item]) for item in raw_questions or () if not closed)
+    view = build_claim_view(status, questions, {}, time.time())
+
+    data = {key: data[key] for key in (*_CLAIM_FIRST, *data) if key in data}
+    names = {**CLAIM_NAMES, "questions": STALE_QUESTIONS} if closed else CLAIM_NAMES
+    full, *fields = document_entries(data, names)
+    entries = [
+        _unfolded(entry) if entry.key == "closure" or (entry.key == "questions" and questions) else entry
+        for entry in fields
+    ]
+    jobs = _job_entries(claim, view, data)
+    known_jobs = Entry(
+        key="jobs",
+        label="job",
+        note=f"{len(jobs)} 個 · {JOBS_ARE_PARTIAL}",
+        children=jobs,
+        text=lambda: JOBS_ARE_PARTIAL,
+        expand=True,
+    )
+    return Loaded((*problem, full, known_jobs, *entries), _claim_note(view, status.closure_unix))
+
+
+# -- job（inspect） ------------------------------------------------------------
+
+JOB_NAMES = {
+    "job": "工作內容",
+    "runtime": "執行紀錄",
+    "results": "結果",
+    "usage": "用量",
+    "trace": "選模紀錄",
+    "isolation_suspect": "曾有隔離事故",
+    "terminal_unix": "結果入庫時間",
+}
+
+
+def load_job(session: MonitorSession, claim: str, ref: JobRef) -> Loaded:
+    reply = session.inspect(claim, ref)
+    detail = JobDetail.parse(ref, reply)
+    note = " · ".join(part or MISSING for part in (detail.stage, detail.persona, detail.agent_model, detail.state))
+    return Loaded(document_entries(reply["job"], JOB_NAMES), note)
+
+
+# -- claim 清單 ----------------------------------------------------------------
+
+
+def load_questions(session: MonitorSession) -> Loaded:
+    """待回答一律取自 decision queue；view 裡的詢問在結案後不會清掉。"""
+    items = session.decision_queue()
+
+    def fields(question: object) -> tuple[Entry, ...]:
+        if isinstance(question, Mapping):
+            return document_entries(question, {})
+        return (Entry(key="", label="完整內容", text=partial(full_text, question)),)
+
+    entries = tuple(
+        Entry(
+            key=brief([item.claim, item.raw]),
+            label=item.claim,
+            note=summarize(item.raw),
+            children=(*fields(item.raw), claim_entry(item.claim, "claim 細節")),
+        )
+        for item in items
+    )
+    claims = len({item.claim for item in items})
+    return Loaded(entries, f"{len(items)} 題" + (f"（{claims} 個 claim）" if claims != len(items) else ""))
+
+
+def load_open_claims(session: MonitorSession) -> Loaded:
+    snapshot = session.status()
+    claims = build_jobs_view(snapshot, session.decision_queue()).open_claims
+    counted = snapshot.runtime.open_claims
+    # status 不列 view 還沒推導或損壞的 claim；計數不同時註明，不讓它們無聲消失。
+    differs = f"（Core 計數 {counted}）" if counted not in (None, len(claims)) else ""
+    return Loaded(tuple(claim_entry(view.claim, _claim_note(view)) for view in claims), f"{len(claims)} 件{differs}")
+
+
+#: 每頁件數，也是 thala 的 ``recent_closures`` 上限。
+CLOSURES_PER_PAGE = 100
+
+
+def load_closed_claims(session: MonitorSession, before: tuple[int, int] | None = None, shown: int = 0) -> Loaded:
+    """全部已結案 claim，新到舊逐頁載入；``shown`` 是前面幾頁的件數。"""
+    page = session.recent_closures(CLOSURES_PER_PAGE, before)
+    now = time.time()
+    entries = [
+        claim_entry(
+            item.claim,
+            _claim_note(build_claim_view(ClaimStatus.parse(item.raw), (), {}, now), item.closure_unix),
+            known=item.raw,
+        )
+        for item in page.closures
+    ]
+    shown += len(entries)
+    if page.next is None:
+        return Loaded(tuple(entries), f"共 {shown} 件")
+    older = Entry(
+        key="↓",
+        label=f"↓ 載入更早 {CLOSURES_PER_PAGE} 件",
+        more=partial(load_closed_claims, before=page.next, shown=shown),
+    )
+    return Loaded((*entries, older), f"已載入 {shown} 件，還有更早的")
 
 
 #: 瀏覽器最上層的各節；展開時才查詢。

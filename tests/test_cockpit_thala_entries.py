@@ -3,26 +3,49 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
+
+import pytest
 
 from paulshaclaw.cockpit.thala_entries import (
+    JOBS_ARE_PARTIAL,
     LABEL_LIMIT,
     SECTIONS,
     Entry,
     clean_line,
     clean_text,
+    error_text,
     full_text,
+    load_claim,
+    load_closed_claims,
     load_doctor,
+    load_open_claims,
+    load_questions,
     load_runtime,
     value_entry,
 )
-from paulshaclaw.thala.monitor import ThalaMonitorClient
-from thala_fake_monitor import FakeMonitorServer, FakeMonitorState, doctor_view, runtime_view
+from paulshaclaw.thala.monitor import NotFound, ThalaMonitorClient, ViewUnavailable
+from thala_fake_monitor import (
+    FakeMonitorServer,
+    FakeMonitorState,
+    claim_status,
+    closure_view,
+    doctor_view,
+    job_inspect,
+    runtime_view,
+)
+
+
+@contextmanager
+def _session(server=None, **state):
+    with server or FakeMonitorServer(FakeMonitorState(**state)) as server:
+        with ThalaMonitorClient(server.path).session() as session:
+            yield session
 
 
 def _load(loader, **state):
-    with FakeMonitorServer(FakeMonitorState(**state)) as server:
-        with ThalaMonitorClient(server.path).session() as session:
-            return loader(session)
+    with _session(**state) as session:
+        return loader(session)
 
 
 def _by_key(entries) -> dict[str, Entry]:
@@ -147,5 +170,252 @@ def test_full_text_breaks_escaped_newlines_so_long_strings_stay_readable() -> No
 
 
 def test_sections_are_lazy() -> None:
-    assert [(entry.label, entry.children) for entry in SECTIONS] == [("執行環境", ()), ("診斷", ())]
-    assert all(entry.load is not None for entry in SECTIONS)
+    assert [entry.label for entry in SECTIONS] == ["執行環境", "診斷"]
+    assert all(entry.load is not None and not entry.children for entry in SECTIONS)
+
+
+# -- 待回答 --------------------------------------------------------------------
+
+
+def test_every_waiting_question_is_listed_in_full_with_its_claim() -> None:
+    queue = [
+        ["claim-a", {"resolve_blocked": {"retry_exhausted": "build"}}],
+        ["claim-a", {"finding_disposition": {"evidence": "ev-1", "finding": "長" * 1_000}}],
+        ["claim-b", {"future_question": {"x": [1, 2]}}],
+        ["claim-c", "future_unit_question"],
+    ]
+    claims = [claim_status("claim-b", repo="owner/repo-b")]
+    with _session(queue=queue, claims=claims) as session:
+        loaded = load_questions(session)
+        assert loaded.note == "4 題（3 個 claim）"
+        assert [entry.label for entry in loaded.entries] == ["claim-a", "claim-a", "claim-b", "claim-c"]
+        assert len({entry.key for entry in loaded.entries}) == 4
+        blocked, finding, future, unit = loaded.entries
+        assert blocked.note == 'resolve_blocked={"retry_exhausted":"build"}'
+        assert unit.note == "future_unit_question"
+        for entry, (_, question) in zip(loaded.entries, queue):
+            assert full_text(question) == entry.children[0].text()
+        body = _by_key(finding.children)["finding_disposition"]
+        assert _by_key(body.children)["finding"].text() == "長" * 1_000
+        # 最後一列直接展開該 claim 的細節。
+        assert _row(future.children[-1]) == "claim-b  claim 細節"
+        assert "repo-b" in future.children[-1].load(session).note
+    assert _load(load_questions, queue=[]).note == "0 題"
+    assert _load(load_questions, queue=queue[2:]).note == "2 題"
+
+
+# -- 未結案 claim ----------------------------------------------------------------
+
+
+def _open_claims():
+    return [
+        claim_status("claim-idle", repo="owner/repo-a", target_branch="main", issue="owner/repo-a#1"),
+        claim_status("claim-run", running_jobs=[{"job": "job-1", "attempt": 2}]),
+        claim_status("claim-ask", rendered={"actions": [], "blocked_reasons": [{"retry_exhausted": "build"}]}),
+        claim_status("claim-done", closure={"done": {"merge_commit": "abc"}}, closure_unix=1_700_000_000),
+    ]
+
+
+QUEUE = [["claim-ask", {"resolve_blocked": {"retry_exhausted": "build"}}]]
+
+
+def test_open_claims_use_the_same_order_and_marks_as_jobs() -> None:
+    loaded = _load(load_open_claims, claims=_open_claims(), queue=QUEUE, runtime=runtime_view(open_claims=3))
+    assert loaded.note == "3 件"
+    assert [entry.key for entry in loaded.entries] == ["claim-ask", "claim-run", "claim-idle"]
+    assert all(entry.load is not None for entry in loaded.entries)
+    asked, running, idle = loaded.entries
+    assert asked.note.startswith("[待主 agent 回答] [需 cancel 或調整授權] 推導 ")
+    assert running.note.startswith("[執行中] 推導 ")
+    assert idle.note.startswith("repo-a · main · owner/repo-a#1 · 推導 ")
+
+
+def test_open_claims_missing_from_status_are_pointed_out() -> None:
+    """status 略過 view 還沒推導或損壞的 claim；與 Core 的計數不同時要看得出來。"""
+    loaded = _load(load_open_claims, claims=_open_claims(), runtime=runtime_view(open_claims=5))
+    assert loaded.note == "3 件（Core 計數 5）"
+
+
+# -- 已結案 claim ----------------------------------------------------------------
+
+
+def test_all_closed_claims_are_reachable_page_by_page_without_duplicates() -> None:
+    closures = [closure_view(f"claim-{seq:03d}", seq) for seq in range(250)]
+    notes, keys, pages = [], [], []
+    with _session(closures=closures) as session:
+        loader = load_closed_claims
+        while loader is not None:
+            loaded = loader(session)
+            *claims, last = loaded.entries
+            loader = last.more
+            if loader is None:
+                claims.append(last)
+            else:
+                assert last.label == "↓ 載入更早 100 件"
+            pages.append(len(claims))
+            keys.extend(entry.key for entry in claims)
+            notes.append(loaded.note)
+    assert pages == [100, 100, 50]
+    assert keys == [f"claim-{seq:03d}" for seq in reversed(range(250))]
+    assert notes == ["已載入 100 件，還有更早的", "已載入 200 件，還有更早的", "共 250 件"]
+    assert _load(load_closed_claims).note == "共 0 件"
+
+
+def test_closed_claims_show_how_and_when_they_closed() -> None:
+    closures = [
+        closure_view("claim-done", 3, issue="owner/repo-a#3"),
+        closure_view("claim-reject", 2, closure={"reject": {"reason": "不需要", "decided_by": "decision-1"}}),
+        closure_view("claim-old", 1, closure={"reject": {"reason": "x", "decided_by": "cancel-1"}}, closure_unix=None),
+    ]
+    done, reject, cancel = _load(load_closed_claims, closures=closures).entries
+    closed_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(1_700_000_003))
+    assert done.note == f"[已結案（done）] repo-a · main · owner/repo-a#3 · 結案 {closed_at}"
+    assert reject.note.startswith("[已結案（reject）] repo-a · main · 結案 ")
+    assert cancel.note == "[已結案（cancel）] repo-a · main · 結案 --"
+
+
+# -- claim 細節 ------------------------------------------------------------------
+
+
+def _claim(claim: str = "claim-a", known=None, **state):
+    return _load(lambda session: load_claim(session, claim, known), **state)
+
+
+def _document(loaded) -> dict:
+    """「完整內容」一列的原文。"""
+    (entry,) = [entry for entry in loaded.entries if entry.label == "完整內容"]
+    return json.loads(entry.text())
+
+
+def test_claim_detail_has_every_field_of_status_and_next_step() -> None:
+    status = claim_status(
+        "claim-a",
+        repo="owner/repo-a",
+        cost={"claim_tokens": 1_204_331},
+        future_field={"answer": 42},
+        recent_answer_outcomes=["applied"],
+    )
+    progress = {"criteria": {"satisfied": 2, "total": 5}}
+    queue = [*QUEUE, ["claim-a", {"final_approval": "ship-1"}]]
+    loaded = _claim(claims=[status], queue=queue, progress={"claim-a": progress})
+    document = _document(loaded)
+    assert document == {**status, "questions": [{"final_approval": "ship-1"}], "progress": progress}
+    entries = _by_key(loaded.entries)
+    assert set(document) <= set(entries)
+    assert _row(entries["cost"]) == "用量與成本 cost  claim_tokens=1204331"
+    assert _row(entries["future_field"]) == "future_field  answer=42"
+    assert _row(entries["questions"]) == "待回答 questions  1 項"
+    assert entries["questions"].expand
+    assert entries["questions"].children[0].label == "final_approval=ship-1"
+    assert loaded.note.startswith("[待主 agent 回答] repo-a · 推導 ")
+
+
+@pytest.mark.parametrize(
+    ("closure", "field", "value"),
+    [
+        ({"done": {"ship_candidate": "ship-1", "merge_commit": "c" * 40}}, "merge_commit", "c" * 40),
+        ({"reject": {"reason": "理由\n" * 500, "decided_by": "decision-1"}}, "reason", "理由\n" * 500),
+    ],
+)
+def test_closure_of_a_closed_claim_is_unfolded_and_complete(closure, field, value) -> None:
+    status = claim_status("claim-a", closure=closure, closure_unix=1_700_000_000)
+    entry = _by_key(_claim(claims=[status]).entries)["closure"]
+    (variant,) = entry.children
+    assert entry.expand and variant.expand
+    assert _by_key(variant.children)[field].text() == value
+
+
+def test_questions_left_in_a_closed_claims_view_are_not_presented_as_waiting() -> None:
+    """結案後 view 仍留著舊詢問：不標「待主 agent 回答」、不展開，並註明已失效；內容仍查得到。"""
+    status = claim_status("claim-a", closure={"reject": {"reason": "不做", "decided_by": "d-1"}}, view_stale=True)
+    loaded = _claim(claims=[status], questions={"claim-a": [{"final_approval": "ship-1"}]})
+    assert loaded.note.startswith("[已結案（reject）]")
+    assert "待主 agent 回答" not in loaded.note
+    entry = _by_key(loaded.entries)["questions"]
+    assert entry.label == "結案前的詢問（已失效） questions"
+    assert not entry.expand
+    assert entry.children[0].label == "final_approval=ship-1"
+
+
+def test_closed_claim_without_a_usable_view_still_shows_its_closure() -> None:
+    known = closure_view("claim-a", 7, closure={"reject": {"reason": "不做", "decided_by": "d-1"}})
+    # 結案摘要獨有的欄位（closure_seq）與 status 的欄位合併。
+    merged = _document(_claim(known=known, claims=[claim_status("claim-a", closure=known["closure"])]))
+    assert merged["closure_seq"] == 7 and "rendered" in merged
+
+    server = FakeMonitorServer(FakeMonitorState(closures=[known]))
+    server.overrides["next_step"] = lambda query: {
+        "error": {"view_unavailable": {"claim": query["claim"], "reason": "unknown field `x`"}}
+    }
+    with _session(server) as session:
+        (entry,) = load_closed_claims(session).entries
+        loaded = entry.load(session)
+        with pytest.raises(ViewUnavailable):
+            load_claim(session, "claim-a")
+    problem, *_ = loaded.entries
+    assert problem.label.startswith("⚠ 只有結案摘要") and "unknown field `x`" in problem.text()
+    assert _document(loaded) == known
+    assert loaded.note.startswith("[已結案（reject）] repo-a · main · 結案 ")
+
+
+def test_unknown_claim_raises_so_the_node_shows_the_error() -> None:
+    with pytest.raises(NotFound):
+        _claim("claim-x")
+    assert "not_found" in error_text(NotFound())
+
+
+def test_claim_detail_lists_every_job_mentioned_in_the_reply_once() -> None:
+    def ref(job: str, attempt: int = 1) -> dict:
+        return {"job": job, "attempt": attempt}
+
+    status = claim_status(
+        "claim-a",
+        running_jobs=[ref("job-run", 2)],
+        pending_launch=[ref("job-wait")],
+        launch_refusals=[[ref("job-wait"), ["job_not_current"]], [ref("job-old"), ["reservation_invalid"]]],
+        rendered={
+            "actions": [],
+            "waiting_conditions": [{"running_job": ref("job-run", 2)}],
+            "blocked_reasons": [{"isolation_incident": {"job": ref("job-leak"), "kind": "k"}}],
+        },
+    )
+    jobs = _by_key(_claim(claims=[status]).entries)["jobs"]
+    assert jobs.note.startswith("4 個 · ") and jobs.note.endswith(JOBS_ARE_PARTIAL)
+    assert jobs.expand
+    assert [_row(child) for child in jobs.children] == [
+        "job-run#2  執行中",
+        "job-wait#1  等待啟動、啟動受阻（job_not_current）",
+        "job-old#1  啟動受阻（歷史 attempt）（reservation_invalid）",
+        "job-leak#1",
+    ]
+    assert all(child.load is not None for child in jobs.children)
+    # 一個都沒提到時也要說明清單不完整，不能看起來像沒跑過 job。
+    none = _by_key(_claim(claims=[claim_status("claim-a")]).entries)["jobs"]
+    assert none.note == f"0 個 · {JOBS_ARE_PARTIAL}"
+    assert none.text() == JOBS_ARE_PARTIAL
+
+
+# -- job 細節 --------------------------------------------------------------------
+
+
+def _job_state(detail) -> dict:
+    status = claim_status("claim-a", running_jobs=[{"job": "job-1", "attempt": 1}])
+    return {"claims": [status], "jobs": {("claim-a", "job-1", 1): detail}}
+
+
+def test_job_detail_shows_the_whole_inspect_reply() -> None:
+    detail = job_inspect("claim-a", "job-1", 1, stage="build", persona="builder", harness="codex", model="m-1")
+    detail["results"] = [{"outcome": {"completed": {"payload": {"summary": "x" * 160_000}}}, "terminal_exit": 0}]
+    detail["usage"] = {"input_tokens": 1_000, "output_tokens": 20}
+    detail["trace"] = {"selected": {"harness": "codex", "model": "m-1"}, "skipped": []}
+    detail["future_field"] = [1]
+    with _session(**_job_state(detail)) as session:
+        jobs = _by_key(load_claim(session, "claim-a").entries)["jobs"]
+        loaded = jobs.children[0].load(session)
+    assert loaded.note == "build · builder · codex/m-1 · launched"
+    assert _document(loaded) == detail
+    entries = _by_key(loaded.entries)
+    assert [entry.key for entry in loaded.entries] == ["", *detail]
+    assert _row(entries["usage"]) == "用量 usage  input_tokens=1000 · output_tokens=20"
+    assert _row(_by_key(entries["trace"].children)["selected"]) == "selected  codex/m-1"
+    assert json.loads(entries["results"].children[0].text()) == detail["results"][0]
