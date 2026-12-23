@@ -1064,3 +1064,76 @@ def test_poller_puts_the_stale_core_warning_before_other_warnings():
     assert view.state == STATE_OK and len(view.warnings) == 2
     assert view.warnings[0].startswith("Core 已 10 分鐘沒有 tick")
     assert "⚠ Core 已 10 分鐘沒有 tick" in jobs_border(view)[1]
+
+
+# -- 補查 inspect 卡住或變慢時保留已拿到的結果（終審 #1） --------------------------------
+
+
+def _running_state(count: int) -> FakeMonitorState:
+    state = FakeMonitorState(
+        claims=[
+            claim_status(f"claim-{index}", running_jobs=[{"job": f"job-{index}", "attempt": 1}])
+            for index in range(count)
+        ],
+        queue=[["claim-0", {"final_approval": "ship-1"}]],
+    )
+    for index in range(count):
+        state.jobs[(f"claim-{index}", f"job-{index}", 1)] = job_inspect(
+            f"claim-{index}", f"job-{index}", 1, stage="build", persona="builder", harness="h", model="m"
+        )
+    return state
+
+
+@pytest.mark.parametrize("failure", ["hang", "eof"])
+def test_failed_inspect_keeps_status_queue_and_cached_details(failure):
+    state = _running_state(2)
+    with FakeMonitorServer(state) as server:
+
+        def second_job_fails(query):
+            job = query["target"]["job"]["job"]
+            return {"inspect": {"job": state.jobs[("claim-0", "job-0", 1)]}} if job == "job-0" else failure
+
+        server.overrides["inspect"] = second_job_fails
+        poller = _poller(server, timeout=0.4)
+        for _ in range(2):  # 該 job 每輪都卡住：面板仍持續顯示
+            view = poller.poll_once()
+            assert view.state == STATE_OK
+            assert [claim.claim for claim in view.claims] == ["claim-0", "claim-1"]
+            assert _claim(view, "claim-0").marks == (MARK_AWAITING_ANSWER, MARK_RUNNING)
+            assert [_claim(view, f"claim-{i}").jobs[0].stage for i in (0, 1)] == ["build", MISSING]
+            assert len(view.warnings) == 1 and "只顯示部分結果" in view.warnings[0]
+            assert "⚠ 補查 job 細節" in jobs_border(view)[1]
+        assert len(server.queries("inspect")) == 3  # job-0 走快取，只有失敗的再問一次
+
+        # 中途放棄的那一輪也記下 job → claim：事件仍能讓已快取的細節失效。
+        state.add_notification("job_launched", "claim-0")
+        del server.overrides["inspect"]
+        recovered = poller.poll_once()
+        assert len(server.queries("inspect")) == 5
+    assert recovered.warnings == ()
+    assert _claim(recovered, "claim-1").jobs[0].stage == "build"
+
+
+def test_slow_inspects_stop_at_the_per_poll_time_budget(monkeypatch):
+    monkeypatch.setattr("paulshaclaw.thala.poller.INSPECT_BUDGET_SECONDS", 0.5)
+    state = _running_state(10)
+    with FakeMonitorServer(state) as server:
+
+        def slow(query):
+            time.sleep(0.15)
+            ref = query["target"]["job"]
+            return {"inspect": {"job": state.jobs[(query["claim"], ref["job"], ref["attempt"])]}}
+
+        server.overrides["inspect"] = slow
+        poller = _poller(server, timeout=5)
+        started = time.monotonic()
+        view = poller.poll_once()
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.2, elapsed  # 10 個都等完要 1.5 秒
+        assert view.state == STATE_OK and len(view.claims) == 10
+        done = sum(1 for claim in view.claims if claim.jobs[0].stage == "build")
+        assert 1 <= done < 10
+        assert len(view.warnings) == 1 and "只顯示部分結果" in view.warnings[0]
+        # 已補到的留在快取，下一輪接著補其餘的。
+        again = poller.poll_once()
+        assert sum(1 for claim in again.claims if claim.jobs[0].stage == "build") > done

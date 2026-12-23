@@ -51,6 +51,8 @@ INTERVAL_ENV = "PSC_THALA_POLL_SECONDS"
 CURSOR_PATH_ENV = "PSC_THALA_CURSOR_PATH"
 #: 每輪最多補查幾個 job 的 inspect，限制單輪延遲。
 DEFAULT_MAX_INSPECTS = 24
+#: 每輪補查 inspect 的合計秒數上限；到了就先發布已拿到的，其餘留給下一輪。
+INSPECT_BUDGET_SECONDS = 10.0
 JOB_CACHE_LIMIT = 512
 
 
@@ -102,32 +104,36 @@ def view_for_error(exc: BaseException) -> JobsView:
     return unavailable_view(STATE_DEGRADED, f"內部錯誤：{exc.__class__.__name__}")
 
 
+def open_job_claims(snapshot: StatusSnapshot) -> dict[JobRef, str]:
+    """未結案 claim 的執行中／等待啟動 job → claim 對照。"""
+    return {
+        ref: claim.claim
+        for claim in snapshot.claims
+        if claim.closure is None
+        for ref in (*claim.running_jobs, *claim.pending_launch)
+    }
+
+
 def inspect_jobs(
     session: MonitorSession,
-    snapshot: StatusSnapshot,
+    jobs: Mapping[JobRef, str],
     cache: "OrderedDict[JobRef, JobDetail] | dict[JobRef, JobDetail]",
     max_inspects: int,
     should_stop: Callable[[], bool] = lambda: False,
-) -> dict[JobRef, str]:
-    """對未結案 claim 的執行中／等待啟動 job 補查 inspect；回傳 job → claim 對照。
+) -> None:
+    """對 ``jobs``（見 ``open_job_claims``）中還沒快取的 job 補查 inspect，寫進 ``cache``。
 
     ``should_stop`` 回 True 時停止補查（poller 關閉、或 bot 的整體期限快到）。
     """
     budget = max_inspects
-    claim_of: dict[JobRef, str] = {}
-    for claim in snapshot.claims:
-        if claim.closure is not None:
+    for ref, claim in jobs.items():
+        if ref in cache or budget <= 0 or should_stop():
             continue
-        for ref in (*claim.running_jobs, *claim.pending_launch):
-            claim_of[ref] = claim.claim
-            if ref in cache or budget <= 0 or should_stop():
-                continue
-            budget -= 1
-            try:
-                cache[ref] = session.inspect_job(claim.claim, ref)
-            except MonitorReplyError:
-                continue  # NotFound／ViewUnavailable：該 job 顯示 "--"
-    return claim_of
+        budget -= 1
+        try:
+            cache[ref] = session.inspect_job(claim, ref)
+        except MonitorReplyError:
+            continue  # NotFound／ViewUnavailable：該 job 顯示 "--"
 
 
 #: 整體期限快到時保留這麼多秒不再補查 inspect，讓已拿到的結果能及時回傳。
@@ -163,7 +169,7 @@ def query_jobs_view(
                 return remaining is not None and remaining < INSPECT_DEADLINE_MARGIN_SECONDS
 
             try:
-                inspect_jobs(session, snapshot, details, max_inspects, near_deadline)
+                inspect_jobs(session, open_job_claims(snapshot), details, max_inspects, near_deadline)
             except ThalaUnavailable:
                 warnings.append(f"補查 job 細節時逾時{budget_note}，只顯示部分結果")
     except Exception as exc:  # noqa: BLE001
@@ -172,13 +178,7 @@ def query_jobs_view(
             if budget_note and view.state != STATE_NOT_CONFIGURED:
                 view = replace(view, reason=f"{view.reason}{budget_note}")
             return view
-    wanted = {
-        ref
-        for claim in snapshot.claims
-        if claim.closure is None
-        for ref in (*claim.running_jobs, *claim.pending_launch)
-    }
-    missing = len(wanted - set(details))
+    missing = len(set(open_job_claims(snapshot)) - set(details))
     if missing and not warnings:
         limit_note = "" if deadline_seconds is None else f"；整體期限 {deadline_seconds:g} 秒"
         warnings.append(f"{missing} 個 job 沒有細節（查無、期限或上限{limit_note}），顯示 --")
@@ -374,10 +374,10 @@ class ThalaJobsPoller:
             snapshot, queue = session.status(), session.decision_queue()
         dirty, full = self.tracker.take()
         self._invalidate(dirty, full)
-        self._inspect_jobs(session, snapshot)
+        warnings = (*result.warnings, *self._inspect_jobs(session, snapshot))
         note = f"{result.mode}:{result.reason}"
         return build_jobs_view(
-            snapshot, queue, dict(self._jobs), now=self._clock(), sync_note=note, warnings=result.warnings
+            snapshot, queue, dict(self._jobs), now=self._clock(), sync_note=note, warnings=warnings
         )
 
     def _invalidate(self, dirty: set[str], full: bool) -> None:
@@ -391,9 +391,18 @@ class ThalaJobsPoller:
         for ref in [ref for ref in self._jobs if self._claim_of.get(ref) in dirty]:
             self._jobs.pop(ref, None)
 
-    def _inspect_jobs(self, session: MonitorSession, snapshot: StatusSnapshot) -> None:
-        self._claim_of = inspect_jobs(session, snapshot, self._jobs, self.max_inspects, self._stop.is_set)
+    def _inspect_jobs(self, session: MonitorSession, snapshot: StatusSnapshot) -> tuple[str, ...]:
+        """補查 job 細節並回傳警告；status 與 decision queue 已到手，補查失敗不丟掉它們。"""
+        # 先記對照：中途放棄時，已快取的細節之後仍能依 claim 失效。
+        self._claim_of = open_job_claims(snapshot)
+        warnings: tuple[str, ...] = ()
+        session.limit_remaining(INSPECT_BUDGET_SECONDS)
+        try:
+            inspect_jobs(session, self._claim_of, self._jobs, self.max_inspects, self._stop.is_set)
+        except ThalaUnavailable as exc:
+            warnings = (f"補查 job 細節失敗（{exc}），只顯示部分結果",)
         if self._stop.is_set():
             raise _Stopped()
         while len(self._jobs) > JOB_CACHE_LIMIT:
             self._jobs.popitem(last=False)
+        return warnings

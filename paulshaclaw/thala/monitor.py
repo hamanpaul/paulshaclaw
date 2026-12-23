@@ -623,6 +623,10 @@ class MonitorSession:
             raise socket.timeout("thala monitor request deadline")
         return remaining
 
+    def limit_remaining(self, seconds: float) -> None:
+        """從現在起，這條連線之後的所有請求合計最多 ``seconds`` 秒。"""
+        self.deadline = self._clock() + seconds
+
     def remaining(self) -> float | None:
         """距離 session 整體期限還有幾秒；沒有整體期限回 None。"""
         if self.deadline is None:
