@@ -314,6 +314,7 @@ cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 
 - `psc coordinator ...` / `psc deck ...` / `psc monitor ...`：已於 Thala M6 退役，只印替代做法（cockpit JOBS、`/manager status`）。
 - `psc memory ...`：印出已遷移至 `paulsha-hippo` 的指引。
 - [`scripts/start.sh`](./scripts/start.sh)：串起 bot、cost footer、dream 與 cockpit 所需的 operator shell 行為；不管理任何編排平面服務。
+- cockpit：JOBS 只列進行中的 claim 與最近結案；按 `m` 開全畫面的 Thala 瀏覽器，一棵樹、展開才查詢，按 enter 看全文、`r` 重查該節點、esc 返回。目前有「執行環境」（`runtime_status`）與「診斷」（`doctor`）兩節；monitor 不計算的項目標示「未計算」。
 - Telegram：`/manager status` 查 Thala（open claim 數、待回答、需處理、執行中的 job）；`/manager tick` 與 `/dispatch <task_id>` 已停用（`/dispatch %<pane> <訊息>` 照常轉送到 tmux pane）。
 - **bot 主動告警**（掛在 listener 既有的 polling 迴圈，不另起常駐進程；只通知、不做容量治理）：
   - bro-queue 積壓超過 `PSC_BRO_QUEUE_ALERT_THRESHOLD_SECONDS`（預設 600 秒）未消化時告警（#275）。

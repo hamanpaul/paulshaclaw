@@ -358,7 +358,7 @@ def describe_state(view: JobsView) -> str:
 
 
 def format_status_text(view: JobsView, *, max_claims: int = 20) -> str:
-    """bot `/manager status` 與 cockpit manager 面板共用的純文字摘要。"""
+    """bot `/manager status` 的純文字摘要。"""
     lines = ["thala status"]
     if not view.available:
         lines.append(describe_state(view))
