@@ -1,6 +1,8 @@
 """thala monitor 協定 3 consumer client（M6 WP-C6／C10）。"""
 from __future__ import annotations
 
+import os
+import stat
 import time
 
 import pytest
@@ -21,6 +23,8 @@ from thala_fake_monitor import (
     FakeMonitorServer,
     FakeMonitorState,
     claim_status,
+    closure_view,
+    doctor_view,
     job_inspect,
     runtime_view,
 )
@@ -33,6 +37,47 @@ def test_socket_path_resolution_prefers_explicit_env_then_container_root() -> No
         resolve_socket_path({"THALA_HOST_ROOT": "/srv/thala", "PSC_THALA_CONSUMER_SOCKET": "/run/x/consumer/monitor.sock"})
         == "/run/x/consumer/monitor.sock"
     )
+
+
+def test_socket_path_falls_back_to_the_standard_direct_deployment_socket(tmp_path) -> None:
+    """兩個設定都沒有時，用同 UID 直接部署的標準位置；只有那個 socket 真的存在才算數。"""
+    env = {"XDG_RUNTIME_DIR": str(tmp_path)}
+    path = tmp_path / "thala-default" / "consumer" / "monitor.sock"
+    assert resolve_socket_path(env) is None
+    path.parent.mkdir(parents=True)
+    path.write_text("", encoding="utf-8")
+    assert resolve_socket_path(env) is None, "一般檔案不是 socket"
+    path.unlink()
+    os.mknod(path, stat.S_IFSOCK | 0o600)  # 不用 bind：pytest 的暫存路徑可能超過 AF_UNIX 長度上限
+    assert resolve_socket_path(env) == str(path)
+    # 明確設定一律優先，即使指到的 socket 不存在。
+    assert resolve_socket_path({**env, "PSC_THALA_CONSUMER_SOCKET": "/run/x.sock"}) == "/run/x.sock"
+    assert (
+        resolve_socket_path({**env, "THALA_HOST_ROOT": "/srv/thala"})
+        == "/srv/thala/monitor-consumer/sock/monitor.sock"
+    )
+
+
+def test_socket_path_fallback_ignores_sockets_of_other_accounts_and_symlinks(tmp_path, monkeypatch) -> None:
+    """標準位置只用於同 UID 直接部署：別的帳號擁有的 socket、指向 socket 的 symlink 都不採用。"""
+    env = {"XDG_RUNTIME_DIR": str(tmp_path)}
+    path = tmp_path / "thala-default" / "consumer" / "monitor.sock"
+    path.parent.mkdir(parents=True)
+    real = tmp_path / "elsewhere.sock"
+    os.mknod(real, stat.S_IFSOCK | 0o600)
+    path.symlink_to(real)
+    assert resolve_socket_path(env) is None, "symlink 不跟隨"
+    path.unlink()
+    os.mknod(path, stat.S_IFSOCK | 0o600)
+    assert resolve_socket_path(env) == str(path)
+    owner = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    assert resolve_socket_path(env) is None, "擁有者不是目前帳號"
+
+
+def test_tests_never_resolve_the_live_consumer_socket() -> None:
+    """conftest 的隔離也要涵蓋標準位置，否則在有 Thala 的機器上跑測試會連到真的 socket。"""
+    assert resolve_socket_path() is None
 
 
 def test_unconfigured_client_raises_not_configured() -> None:
@@ -170,6 +215,14 @@ def test_inspect_job_extracts_stage_persona_agent_model() -> None:
     )
 
 
+def test_doctor_returns_the_reply_untouched_including_unknown_fields() -> None:
+    state = FakeMonitorState(doctor=doctor_view(candidate_refs=7, future_field={"x": 1}))
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path).session() as session:
+            assert session.doctor() == state.doctor
+        assert server.queries() == [{"query": "doctor"}]
+
+
 def test_error_replies_map_to_typed_exceptions() -> None:
     with FakeMonitorServer() as server:
         server.overrides["status"] = lambda query: {
@@ -263,6 +316,32 @@ def test_partial_line_then_close_is_unavailable() -> None:
             ThalaMonitorClient(server.path, timeout=0.3).runtime_status()
 
 
+def test_closures_page_backwards_and_keep_the_raw_reply() -> None:
+    state = FakeMonitorState(
+        closures=[closure_view(f"claim-{seq}", seq, future_field=seq) for seq in range(1, 6)]
+        + [closure_view("claim-old", 0, closure_unix=None)]
+    )
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path, timeout=2).session() as session:
+            first = session.recent_closures(limit=4)
+            second = session.recent_closures(limit=4, before=first.next)
+    assert [item.claim for item in first.closures] == ["claim-5", "claim-4", "claim-3", "claim-2"]
+    assert [item.claim for item in second.closures] == ["claim-1", "claim-old"]
+    assert second.next is None
+    assert first.closures[0].raw == state.closures[4]
+
+
+def test_inspect_returns_the_whole_reply() -> None:
+    state = FakeMonitorState()
+    detail = job_inspect("claim-a", "job-1", 1, stage="build", persona="builder", harness="codex", model="m-1")
+    detail["future_field"] = {"x": 1}
+    state.jobs[("claim-a", "job-1", 1)] = detail
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path, timeout=2).session() as session:
+            assert session.inspect("claim-a", JobRef("job-1", 1)) == {"job": detail}
+            assert session.inspect_job("claim-a", JobRef("job-1", 1)).stage == "build"
+
+
 def test_client_never_sends_write_shaped_queries() -> None:
     """consumer 只送唯讀查詢；本模組沒有 submit／decide／cancel 之類的請求。"""
     names = {
@@ -273,6 +352,7 @@ def test_client_never_sends_write_shaped_queries() -> None:
         "inspect",
         "events",
         "recent_closures",
+        "doctor",
     }
     source = open(monitor.__file__, encoding="utf-8").read()
     sent = {

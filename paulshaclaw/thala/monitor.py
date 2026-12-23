@@ -13,7 +13,7 @@
   為 tag 的 snake_case）、``MonitorReply``／``MonitorError``（外部 tag）。
 
 consumer 只送查詢（status、decision_queue、next_step、inspect、events、
-recent_closures、runtime_status），本模組沒有任何寫入請求。回覆一律寬鬆
+recent_closures、runtime_status、doctor），本模組沒有任何寫入請求。回覆一律寬鬆
 解析：未知欄位與未知 enum 變體保留原值、不視為錯誤（M6 §5.3、paulshaclaw#393）。
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -43,15 +44,27 @@ SOCKET_ENV = "PSC_THALA_CONSUMER_SOCKET"
 #: 容器部署：host 端使用 ``${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock``。
 HOST_ROOT_ENV = "THALA_HOST_ROOT"
 CONTAINER_CONSUMER_SOCKET = ("monitor-consumer", "sock", "monitor.sock")
+#: 同 UID 直接部署的標準位置：``$XDG_RUNTIME_DIR/thala-default/consumer/monitor.sock``。
+RUNTIME_DIR_ENV = "XDG_RUNTIME_DIR"
+DIRECT_CONSUMER_SOCKET = ("thala-default", "consumer", "monitor.sock")
+
+
+def _is_own_socket(path: str) -> bool:
+    """path 本身（不跟隨 symlink）是 socket，且擁有者是目前的有效 UID。"""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
 
 
 def resolve_socket_path(env: Mapping[str, str] | None = None) -> str | None:
     """consumer socket 路徑：``PSC_THALA_CONSUMER_SOCKET`` 優先，其次容器部署的
-    ``${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock``；都沒設回 None（未設定）。
+    ``${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock``；都沒設時，用同 UID 直接部署
+    的標準位置（該 socket 存在且屬於目前帳號才算），否則回 None（未設定）。
 
-    直接部署（UID 模式 ``/run/thala-<instance>/consumer/monitor.sock``、同 UID 模式
-    ``R/consumer/monitor.sock``）的路徑依 instance／暫存根目錄而定，一律以
-    ``PSC_THALA_CONSUMER_SOCKET`` 明確指定，不猜。
+    其他直接部署（UID 模式 ``/run/thala-<instance>/consumer/monitor.sock``、自訂的 instance 或
+    暫存根目錄）一律以 ``PSC_THALA_CONSUMER_SOCKET`` 明確指定，不猜。
     """
     source = os.environ if env is None else env
     explicit = (source.get(SOCKET_ENV) or "").strip()
@@ -60,6 +73,11 @@ def resolve_socket_path(env: Mapping[str, str] | None = None) -> str | None:
     host_root = (source.get(HOST_ROOT_ENV) or "").strip()
     if host_root:
         return os.path.join(host_root, *CONTAINER_CONSUMER_SOCKET)
+    runtime_dir = (source.get(RUNTIME_DIR_ENV) or "").strip()
+    if runtime_dir:
+        standard = os.path.join(runtime_dir, *DIRECT_CONSUMER_SOCKET)
+        if _is_own_socket(standard):
+            return standard
     return None
 
 
@@ -504,6 +522,7 @@ class ClosureSummary:
     repo: str | None
     target_branch: str | None
     issue: str | None
+    raw: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -719,6 +738,10 @@ class MonitorSession:
     def runtime_status(self) -> RuntimeSummary:
         return RuntimeSummary.parse(self.request({"query": "runtime_status"}, "runtime_status"))
 
+    def doctor(self) -> Mapping[str, Any]:
+        """診斷原文。monitor 只查 DB 與 daemon 檔案，內容比 Thala 自己的 ``doctor`` 指令少。"""
+        return _map(self.request({"query": "doctor"}, "doctor"))
+
     def status(self, claim: str | None = None) -> StatusSnapshot:
         snapshot = StatusSnapshot.parse(self.request({"query": "status", "claim": claim}, "status"))
         return replace(snapshot, received_unix=time.time())
@@ -730,11 +753,14 @@ class MonitorSession:
     def next_step(self, claim: str) -> Mapping[str, Any]:
         return _map(self.request({"query": "next_step", "claim": claim}, "next_step"))
 
-    def inspect_job(self, claim: str, job: JobRef) -> JobDetail:
-        body = self.request(
-            {"query": "inspect", "claim": claim, "target": {"job": job.to_wire()}}, "inspect"
+    def inspect(self, claim: str, job: JobRef) -> Mapping[str, Any]:
+        """一個 job attempt 的完整原文 ``{"job": {...}}``；含輸出 payload，可能很大，不要快取。"""
+        return _map(
+            self.request({"query": "inspect", "claim": claim, "target": {"job": job.to_wire()}}, "inspect")
         )
-        return JobDetail.parse(job, body)
+
+    def inspect_job(self, claim: str, job: JobRef) -> JobDetail:
+        return JobDetail.parse(job, self.inspect(claim, job))
 
     def events(self, after: int, limit: int) -> EventsPage:
         body = _map(self.request({"query": "events", "after": int(after), "limit": int(limit)}, "events"))
@@ -766,6 +792,7 @@ class MonitorSession:
                     repo=_opt_str(data.get("repo")),
                     target_branch=_opt_str(data.get("target_branch")),
                     issue=_opt_str(data.get("issue")),
+                    raw=data,
                 )
             )
         next_page = _map(body.get("next"))

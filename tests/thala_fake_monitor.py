@@ -66,6 +66,43 @@ def runtime_view(
     return view
 
 
+def doctor_view(**overrides: Any) -> dict[str, Any]:
+    """DoctorView 的最小合成值；前兩項在 monitor 的回覆裡固定是 0（只有 Thala 的 CLI 會計算）。"""
+    base: dict[str, Any] = {
+        "orphan_worktrees": 0,
+        "residual_local_branches": 0,
+        "temporary_refs": 0,
+        "candidate_refs": 0,
+        "entries": [],
+    }
+    base.update(overrides)
+    return base
+
+
+def closure_view(claim: str, seq: int, **overrides: Any) -> dict[str, Any]:
+    """``recent_closures`` 一筆（ClosureView）的合成值；預設為 done。"""
+    base: dict[str, Any] = {
+        "claim": claim,
+        "closure": {
+            "done": {
+                "ship_candidate": f"ship-{seq}",
+                "merge_operation": f"op-{seq}",
+                "merge_commit": f"{seq:040x}",
+                "closing_operations": [],
+            }
+        },
+        "closure_unix": 1_700_000_000 + seq,
+        "closure_seq": seq,
+        "repo": "owner/repo-a",
+        "target_branch": "main",
+        "issue": None,
+        "parent": None,
+        "root": claim,
+    }
+    base.update(overrides)
+    return base
+
+
 def notification(cursor: int, kind: str = "next_step_changed", claim: str | None = "claim-a") -> dict[str, Any]:
     return {
         "cursor": cursor,
@@ -87,7 +124,13 @@ class FakeMonitorState:
     notifications: dict[int, dict[str, Any]] = field(default_factory=dict)
     high_water: int = 0
     jobs: dict[tuple[str, str, int], dict[str, Any]] = field(default_factory=dict)
+    #: ClosureView 清單（順序不拘；回覆時照 server 的規則排序與分頁）。
     closures: list[dict[str, Any]] = field(default_factory=list)
+    #: claim → 該 claim 的 view 裡的詢問與進度（``next_step``）；詢問沒指定時取自 ``queue``。
+    #: 真實的 view 在結案後仍留著舊詢問，decision queue 則不列。
+    questions: dict[str, list[Any]] = field(default_factory=dict)
+    progress: dict[str, Any] = field(default_factory=dict)
+    doctor: dict[str, Any] = field(default_factory=doctor_view)
     degraded: bool = False
 
     def add_notification(self, kind: str = "next_step_changed", claim: str | None = "claim-a") -> int:
@@ -110,6 +153,36 @@ class FakeMonitorState:
             return {"error": {"cursor_expired": {"oldest": self.high_water + 1}}}
         events = [self.notifications[key] for key in sorted(self.notifications) if key > after][: max(limit, 0)]
         return {"events": {"events": events, "next": events[-1]["cursor"] if events else after}}
+
+    def recent_closures(self, limit: int, before: dict[str, int] | None) -> dict[str, Any]:
+        """照 server.rs 的 ``bounded_recent_closures``：新到舊、每頁最多 100 筆，還有下一頁才帶 ``next``。"""
+
+        def position(row: dict[str, Any]) -> tuple[int, int]:
+            return (row["closure_unix"] or 0, row["closure_seq"])
+
+        rows = sorted(self.closures, key=position, reverse=True)
+        if before is not None:
+            rows = [row for row in rows if position(row) < (before["closure_unix"], before["closure_seq"])]
+        page = rows[: min(limit, 100)]
+        body: dict[str, Any] = {"closures": page}
+        if page and len(rows) > len(page):
+            body["next"] = dict(zip(("closure_unix", "closure_seq"), position(page[-1])))
+        return {"recent_closures": body}
+
+    def next_step(self, claim: str) -> dict[str, Any]:
+        """DerivedViewRecord：與 status 同一份 view，另帶詢問與進度。"""
+        shared = (
+            "claim", "facts_seq", "rendered", "closed", "derived_unix",
+            "repo", "workflow_identity", "workflow_kind", "target_branch", "issue", "parent", "root",
+        )  # fmt: skip
+        for status in self.claims:
+            if status.get("claim") == claim:
+                view = {key: status[key] for key in shared if key in status}
+                asked = [question for asker, question in self.queue if asker == claim]
+                view["questions"] = self.questions.get(claim, asked)
+                view["progress"] = self.progress.get(claim, {"criteria": {"satisfied": 0, "total": 1}})
+                return {"next_step": view}
+        return {"error": "not_found"}
 
 
 class FakeMonitorServer:
@@ -210,6 +283,8 @@ class FakeMonitorServer:
         state = self.state
         if name == "runtime_status":
             return {"runtime_status": state.runtime}
+        if name == "doctor":
+            return {"doctor": state.doctor}
         if name == "status":
             claims = state.claims
             if query.get("claim"):
@@ -229,10 +304,9 @@ class FakeMonitorServer:
                 return {"error": "not_found"}
             return {"inspect": {"job": job}}
         if name == "recent_closures":
-            limit = int(query.get("limit", 0))
-            return {"recent_closures": {"closures": state.closures[:limit]}}
+            return state.recent_closures(int(query.get("limit", 0)), query.get("before"))
         if name == "next_step":
-            return {"error": "not_found"}
+            return state.next_step(query.get("claim"))
         return {"error": "malformed"}
 
 
@@ -280,8 +354,11 @@ class StaticJobsPoller:
     """cockpit 測試用：固定回傳一個 ``JobsView``，不起執行緒、不連 socket。"""
 
     def __init__(self, view=None) -> None:
+        from paulshaclaw.thala.monitor import ThalaMonitorClient
         from paulshaclaw.thala.view import STATE_NOT_CONFIGURED, JobsView
 
+        #: Thala 瀏覽器（``m``）用的 client；需要查詢的測試換成接假 server 的。
+        self.client = ThalaMonitorClient(None)
         self.view = view if view is not None else JobsView(state=STATE_NOT_CONFIGURED, reason="test")
         self.started = 0
         self.stopped = 0

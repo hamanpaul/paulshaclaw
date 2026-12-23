@@ -86,6 +86,7 @@ class ClaimView:
     #: 到取得（或 ``JobsView.with_ages_at`` 指定）的時間為止，距離推導幾秒。
     age_seconds: int | None
     projection_errors: tuple[str, ...] = ()
+    closure_unix: int | None = None
 
     @property
     def awaiting_answer(self) -> bool:
@@ -275,12 +276,21 @@ def build_claim_view(
             f"{error.code}" + (f"/{error.cause_code}" if error.cause_code else "")
             for error in status.projection_errors
         ),
+        closure_unix=status.closure_unix,
     )
 
 
+def core_stale_warning(tick_unix: int | None, now: float) -> str:
+    """Core 停擺時的警告；正常或沒有 tick 資料（無從判斷）時為空字串。"""
+    age = 0 if tick_unix is None else int(now) - tick_unix
+    return f"Core 已 {age // 60} 分鐘沒有 tick，資料可能過時" if age > CORE_TICK_STALE_SECONDS else ""
+
+
 def _rank(view: ClaimView) -> tuple[int, int, int, int]:
+    if view.closed:
+        return (1, -(view.closure_unix or 0), 0, 0)  # 沉底，新到舊；沒有結案時間的排最後
     return (
-        1 if view.closed else 0,
+        0,
         0 if view.needs_attention else 1,
         0 if view.is_running else 1,
         0 if view.jobs else 1,
@@ -312,12 +322,9 @@ def build_jobs_view(
         for status in snapshot.claims
     ]
     ordered = tuple(sorted(claims, key=_rank))  # sorted 穩定：同級沿用 thala 的順序
-    tick_unix = snapshot.runtime.tick_unix
-    tick_age = 0 if tick_unix is None else int(current) - tick_unix  # 沒有 tick 資料：無從判斷，不警告
-    core_stale = tick_age > CORE_TICK_STALE_SECONDS
+    core_stale = core_stale_warning(snapshot.runtime.tick_unix, current)
     if core_stale:
-        # 放最前面：JOBS 副標只顯示第一則警告。
-        warnings = (f"Core 已 {tick_age // 60} 分鐘沒有 tick，資料可能過時", *warnings)
+        warnings = (core_stale, *warnings)  # 放最前面：JOBS 副標只顯示第一則警告
     # open 數量以 thala 的 open claim 計數為準（#393）；拿不到或 Core 停擺（計數停在最後一次
     # tick）才退回本頁未結案數。
     if snapshot.runtime.open_claims is not None and not core_stale:
@@ -358,7 +365,7 @@ def describe_state(view: JobsView) -> str:
 
 
 def format_status_text(view: JobsView, *, max_claims: int = 20) -> str:
-    """bot `/manager status` 與 cockpit manager 面板共用的純文字摘要。"""
+    """bot `/manager status` 的純文字摘要。"""
     lines = ["thala status"]
     if not view.available:
         lines.append(describe_state(view))
@@ -398,5 +405,5 @@ def format_status_text(view: JobsView, *, max_claims: int = 20) -> str:
         lines.append("（沒有未結案的 claim）")
     closed = view.closed_claims
     if closed:
-        lines.append(f"已結案（status 內）: {len(closed)}")
+        lines.append(f"最近結案: {len(closed)}")
     return "\n".join(lines)

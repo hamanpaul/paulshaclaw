@@ -78,38 +78,63 @@ Footer > .footer--description {
 #global-jobs:focus {
     border: round #22C55E;
 }
+
+/* m Thala 瀏覽器：佔滿整個畫面的 Tree，以及唯讀全文 */
+#thala-tree {
+    height: 1fr;
+    padding: 0 1;
+    background: #0F172A;
+    border: round #F97316;
+    border-title-align: left;
+    border-subtitle-align: right;
+}
+#thala-text,
+#thala-text:focus {
+    background: #0F172A;
+    border: round #F97316;
+    border-title-align: left;
+    border-subtitle-align: right;
+}
+#thala-text .text-area--cursor-line {
+    background: #1E293B;
+}
+
 /* Tree 元件配色貼齊 OLED slate 色盤，蓋掉 Textual 預設主題藍。
  * 屬性經 `Tree.COMPONENT_CLASSES` / `Tree.DEFAULT_CSS` 查證，限 0.61 支援者。 */
-#global-jobs > .tree--guides {
+#global-jobs > .tree--guides,
+#thala-tree > .tree--guides {
     color: #475569;
 }
-#global-jobs > .tree--guides-hover {
+#global-jobs > .tree--guides-hover,
+#thala-tree > .tree--guides-hover {
     color: #22C55E;
     text-style: bold;
 }
-#global-jobs > .tree--guides-selected {
+#global-jobs > .tree--guides-selected,
+#thala-tree > .tree--guides-selected {
     color: #FBBF24;
     text-style: bold;
 }
-#global-jobs > .tree--cursor {
+#global-jobs > .tree--cursor,
+#thala-tree > .tree--cursor {
     background: #1E293B;
     color: #F8FAFC;
     text-style: bold;
 }
-#global-jobs:focus > .tree--cursor {
+#global-jobs:focus > .tree--cursor,
+#thala-tree:focus > .tree--cursor {
     background: #1E293B;
 }
-#global-jobs > .tree--highlight-line {
+#global-jobs > .tree--highlight-line,
+#thala-tree > .tree--highlight-line {
     background: #1E293B;
 }
 
 /* ? 說明 modal：置中、品牌橘框卡片 */
-HelpModal,
-ManagerModal {
+HelpModal {
     align: center middle;
 }
-#help-modal,
-#manager-modal {
+#help-modal {
     width: 66;
     height: auto;
     padding: 1 2;

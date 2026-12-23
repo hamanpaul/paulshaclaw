@@ -53,6 +53,7 @@ class HelpModal(ModalScreen[None]):
                 "WORK：↑↓ 選 pane，enter 或雙擊把選中的 pane 換到我面前",
                 "JOBS：↑↓ 移動節點，enter/space 展開或收合該 claim，",
                 "      滾輪或 PgUp/PgDn 捲動，j 收合/展開整個 JOBS 面板",
+                "Thala 瀏覽器（m）：enter 展開或看全文，r 重查，esc 返回",
                 "",
                 "Keys:",
                 *rows,
@@ -62,9 +63,12 @@ class HelpModal(ModalScreen[None]):
                 "banner 摘要（#249），不再逐列列出。",
                 "Enter 或雙擊把選中的 pane 換到我面前；上一次 swap 會在下一次",
                 "swap 前自動復原。",
-                "JOBS 以 claim 為中心，資料來自 thala monitor 的唯讀查詢（背景輪詢）；",
-                "展開看 job 的 stage／persona／agent_model 與 thala 給的原因。",
-                "m 顯示 thala 狀態摘要；t（舊 manager tick）已停用、不送任何請求。",
+                "JOBS 以 claim 為中心，背景輪詢 thala monitor（唯讀）；展開看",
+                "job 的 stage／persona／agent_model 與 thala 給的原因。",
+                "JOBS 只列未結案與最近結案的 claim，其餘在 Thala 瀏覽器：",
+                "執行環境、診斷、待回答、所有 claim 與回覆提到的 job，展開才",
+                "查詢。JOBS 游標停在 claim 上時直接開到該 claim。",
+                "t（舊 manager tick）已停用、不送任何請求。",
                 "active slot 不會用其他 session 的相同幾何來猜測。",
             ]
         )
@@ -80,7 +84,7 @@ class HelpModal(ModalScreen[None]):
         yield card
 
     def action_dismiss_help(self) -> None:
-        callback = getattr(self.app, "_on_help_closed", None)
+        self.dismiss()
+        callback = getattr(self.app, "_on_modal_closed", None)
         if callable(callback):
             callback()
-        self.dismiss()
