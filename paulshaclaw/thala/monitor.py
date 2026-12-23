@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -43,15 +44,25 @@ SOCKET_ENV = "PSC_THALA_CONSUMER_SOCKET"
 #: 容器部署：host 端使用 ``${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock``。
 HOST_ROOT_ENV = "THALA_HOST_ROOT"
 CONTAINER_CONSUMER_SOCKET = ("monitor-consumer", "sock", "monitor.sock")
+#: 同 UID 直接部署的標準位置：``$XDG_RUNTIME_DIR/thala-default/consumer/monitor.sock``。
+RUNTIME_DIR_ENV = "XDG_RUNTIME_DIR"
+DIRECT_CONSUMER_SOCKET = ("thala-default", "consumer", "monitor.sock")
+
+
+def _is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 
 def resolve_socket_path(env: Mapping[str, str] | None = None) -> str | None:
     """consumer socket 路徑：``PSC_THALA_CONSUMER_SOCKET`` 優先，其次容器部署的
-    ``${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock``；都沒設回 None（未設定）。
+    ``${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock``；都沒設時，用同 UID 直接部署
+    的標準位置（該 socket 存在才算），否則回 None（未設定）。
 
-    直接部署（UID 模式 ``/run/thala-<instance>/consumer/monitor.sock``、同 UID 模式
-    ``R/consumer/monitor.sock``）的路徑依 instance／暫存根目錄而定，一律以
-    ``PSC_THALA_CONSUMER_SOCKET`` 明確指定，不猜。
+    其他直接部署（UID 模式 ``/run/thala-<instance>/consumer/monitor.sock``、自訂的 instance 或
+    暫存根目錄）一律以 ``PSC_THALA_CONSUMER_SOCKET`` 明確指定，不猜。
     """
     source = os.environ if env is None else env
     explicit = (source.get(SOCKET_ENV) or "").strip()
@@ -60,6 +71,11 @@ def resolve_socket_path(env: Mapping[str, str] | None = None) -> str | None:
     host_root = (source.get(HOST_ROOT_ENV) or "").strip()
     if host_root:
         return os.path.join(host_root, *CONTAINER_CONSUMER_SOCKET)
+    runtime_dir = (source.get(RUNTIME_DIR_ENV) or "").strip()
+    if runtime_dir:
+        standard = os.path.join(runtime_dir, *DIRECT_CONSUMER_SOCKET)
+        if _is_socket(standard):
+            return standard
     return None
 
 

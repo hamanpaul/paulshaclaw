@@ -294,6 +294,7 @@ Thala 部署端設定，執行 paulshaclaw 的帳號必須加入該群組。
 |---|---|
 | `PSC_THALA_CONSUMER_SOCKET` | consumer socket 路徑。直接部署：UID 模式 `/run/thala-<instance>/consumer/monitor.sock`、同 UID 模式 `R/consumer/monitor.sock` |
 | `THALA_HOST_ROOT` | 容器部署且未設上一項時，使用 `${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock`（bind mount 的 consumer socket） |
+| `XDG_RUNTIME_DIR` | 上兩項都沒設時，若 `$XDG_RUNTIME_DIR/thala-default/consumer/monitor.sock`（同 UID 直接部署的標準位置）存在就直接使用。只在啟動時判斷一次：Thala 比 paulshaclaw 晚啟動時要重開 paulshaclaw，或明確設定 `PSC_THALA_CONSUMER_SOCKET` |
 | `PSC_THALA_POLL_SECONDS` | cockpit 背景輪詢間隔，預設與最小值皆為 30 秒，上限 3600 秒 |
 | `PSC_THALA_STATUS_DEADLINE_SECONDS` | Telegram `/manager status` 查詢 Thala 的整體期限，預設 3 秒，上限 30 秒 |
 | `PSC_THALA_CURSOR_PATH` | 事件 cursor 與 DB／runtime 身分的保存位置，預設 `~/.agents/state/thala-consumer/cockpit-cursor.json` |

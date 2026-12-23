@@ -1,6 +1,8 @@
 """thala monitor 協定 3 consumer client（M6 WP-C6／C10）。"""
 from __future__ import annotations
 
+import os
+import stat
 import time
 
 import pytest
@@ -33,6 +35,30 @@ def test_socket_path_resolution_prefers_explicit_env_then_container_root() -> No
         resolve_socket_path({"THALA_HOST_ROOT": "/srv/thala", "PSC_THALA_CONSUMER_SOCKET": "/run/x/consumer/monitor.sock"})
         == "/run/x/consumer/monitor.sock"
     )
+
+
+def test_socket_path_falls_back_to_the_standard_direct_deployment_socket(tmp_path) -> None:
+    """兩個設定都沒有時，用同 UID 直接部署的標準位置；只有那個 socket 真的存在才算數。"""
+    env = {"XDG_RUNTIME_DIR": str(tmp_path)}
+    path = tmp_path / "thala-default" / "consumer" / "monitor.sock"
+    assert resolve_socket_path(env) is None
+    path.parent.mkdir(parents=True)
+    path.write_text("", encoding="utf-8")
+    assert resolve_socket_path(env) is None, "一般檔案不是 socket"
+    path.unlink()
+    os.mknod(path, stat.S_IFSOCK | 0o600)  # 不用 bind：pytest 的暫存路徑可能超過 AF_UNIX 長度上限
+    assert resolve_socket_path(env) == str(path)
+    # 明確設定一律優先，即使指到的 socket 不存在。
+    assert resolve_socket_path({**env, "PSC_THALA_CONSUMER_SOCKET": "/run/x.sock"}) == "/run/x.sock"
+    assert (
+        resolve_socket_path({**env, "THALA_HOST_ROOT": "/srv/thala"})
+        == "/srv/thala/monitor-consumer/sock/monitor.sock"
+    )
+
+
+def test_tests_never_resolve_the_live_consumer_socket() -> None:
+    """conftest 的隔離也要涵蓋標準位置，否則在有 Thala 的機器上跑測試會連到真的 socket。"""
+    assert resolve_socket_path() is None
 
 
 def test_unconfigured_client_raises_not_configured() -> None:

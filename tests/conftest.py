@@ -76,6 +76,8 @@ def isolate_thala_consumer_env(
     """
     monkeypatch.delenv("PSC_THALA_CONSUMER_SOCKET", raising=False)
     monkeypatch.delenv("THALA_HOST_ROOT", raising=False)
+    # 兩者都沒設時 client 會找 $XDG_RUNTIME_DIR 下的標準 socket（同 UID 直接部署）。
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.setenv(
         "PSC_THALA_CURSOR_PATH",
         str(tmp_path_factory.mktemp("thala-cursor") / "cursor.json"),
