@@ -23,6 +23,7 @@ from thala_fake_monitor import (
     FakeMonitorServer,
     FakeMonitorState,
     claim_status,
+    closure_view,
     doctor_view,
     job_inspect,
     runtime_view,
@@ -296,6 +297,32 @@ def test_partial_line_then_close_is_unavailable() -> None:
         # 送出半行後 server 會等下一個請求；client 的逾時保證不會卡住。
         with pytest.raises(ThalaUnavailable):
             ThalaMonitorClient(server.path, timeout=0.3).runtime_status()
+
+
+def test_closures_page_backwards_and_keep_the_raw_reply() -> None:
+    state = FakeMonitorState(
+        closures=[closure_view(f"claim-{seq}", seq, future_field=seq) for seq in range(1, 6)]
+        + [closure_view("claim-old", 0, closure_unix=None)]
+    )
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path, timeout=2).session() as session:
+            first = session.recent_closures(limit=4)
+            second = session.recent_closures(limit=4, before=first.next)
+    assert [item.claim for item in first.closures] == ["claim-5", "claim-4", "claim-3", "claim-2"]
+    assert [item.claim for item in second.closures] == ["claim-1", "claim-old"]
+    assert second.next is None
+    assert first.closures[0].raw == state.closures[4]
+
+
+def test_inspect_returns_the_whole_reply() -> None:
+    state = FakeMonitorState()
+    detail = job_inspect("claim-a", "job-1", 1, stage="build", persona="builder", harness="codex", model="m-1")
+    detail["future_field"] = {"x": 1}
+    state.jobs[("claim-a", "job-1", 1)] = detail
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path, timeout=2).session() as session:
+            assert session.inspect("claim-a", JobRef("job-1", 1)) == {"job": detail}
+            assert session.inspect_job("claim-a", JobRef("job-1", 1)).stage == "build"
 
 
 def test_client_never_sends_write_shaped_queries() -> None:

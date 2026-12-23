@@ -520,6 +520,7 @@ class ClosureSummary:
     repo: str | None
     target_branch: str | None
     issue: str | None
+    raw: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -750,11 +751,14 @@ class MonitorSession:
     def next_step(self, claim: str) -> Mapping[str, Any]:
         return _map(self.request({"query": "next_step", "claim": claim}, "next_step"))
 
-    def inspect_job(self, claim: str, job: JobRef) -> JobDetail:
-        body = self.request(
-            {"query": "inspect", "claim": claim, "target": {"job": job.to_wire()}}, "inspect"
+    def inspect(self, claim: str, job: JobRef) -> Mapping[str, Any]:
+        """一個 job attempt 的完整原文 ``{"job": {...}}``；含輸出 payload，可能很大，不要快取。"""
+        return _map(
+            self.request({"query": "inspect", "claim": claim, "target": {"job": job.to_wire()}}, "inspect")
         )
-        return JobDetail.parse(job, body)
+
+    def inspect_job(self, claim: str, job: JobRef) -> JobDetail:
+        return JobDetail.parse(job, self.inspect(claim, job))
 
     def events(self, after: int, limit: int) -> EventsPage:
         body = _map(self.request({"query": "events", "after": int(after), "limit": int(limit)}, "events"))
@@ -786,6 +790,7 @@ class MonitorSession:
                     repo=_opt_str(data.get("repo")),
                     target_branch=_opt_str(data.get("target_branch")),
                     issue=_opt_str(data.get("issue")),
+                    raw=data,
                 )
             )
         next_page = _map(body.get("next"))
