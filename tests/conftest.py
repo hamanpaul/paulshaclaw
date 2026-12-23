@@ -63,3 +63,21 @@ def isolate_home_root_for_deploy(
             os.environ.pop("PSC_HOME_ROOT", None)
         else:
             os.environ["PSC_HOME_ROOT"] = previous
+
+
+@pytest.fixture(autouse=True)
+def isolate_thala_consumer_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """M6：測試一律不連真實 thala consumer socket、不寫真實 cursor 檔。
+
+    需要 socket 的測試自行以假 server（tests/thala_fake_monitor.py）設定路徑。
+    """
+    monkeypatch.delenv("PSC_THALA_CONSUMER_SOCKET", raising=False)
+    monkeypatch.delenv("THALA_HOST_ROOT", raising=False)
+    monkeypatch.setenv(
+        "PSC_THALA_CURSOR_PATH",
+        str(tmp_path_factory.mktemp("thala-cursor") / "cursor.json"),
+    )
+    yield

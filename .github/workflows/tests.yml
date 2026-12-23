@@ -30,13 +30,16 @@ jobs:
       - name: Smoke import editable install runtime closure
         run: |
           python - <<'PY'
+          import importlib.util
           import paulshaclaw
-          import paulsha_cortex
           import paulsha_hippo
           import paulsha_hippo.lib.lifecycle
           import paulshaclaw.cost.config
           import paulshaclaw.cockpit
           import textual
+          import paulshaclaw.thala.monitor
+          # Thala M6（WP-C9）：runtime 閉包不得含舊治理平面套件
+          assert importlib.util.find_spec("paulsha" + "_cortex") is None
           PY
 
       - name: Check operator-shell import surface
@@ -46,7 +49,7 @@ jobs:
         # pytest 不在 pyproject 依賴內，於此就地安裝（緊鄰其唯一用途）；
         # 獨立成安裝專用 step 會被 R-19 解析器判定為「僅命中安裝行，未確認
         # 實際測試執行」的 bypass 樣式（訊息明言下一版轉 FAIL），故與下方
-        # 實際執行合併同一 step（同 paulsha-cortex persona-scope.yml 1.0.17
+        # 實際執行合併同一 step（同上游治理 repo persona-scope.yml 1.0.17
         # 同步工法的反向應用：該處是移除多餘安裝，這裡是安裝不可省但要與
         # 執行同 step）。custom-skills 的測試不在 tests/ 底下，得明確列出。
         # 漏掉它等於讓 reply_bridge 的 facade 漂移把關（#90）永遠不會執行。

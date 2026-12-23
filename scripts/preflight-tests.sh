@@ -8,7 +8,7 @@ repo_root="$(cd -P "$script_dir/.." && pwd)"
 source "$script_dir/start.sh" --source-only
 
 # Manager shells may carry PSC_REPO_ROOT for a different checkout (for example
-# the cortex runtime).  This gate validates the current checkout; retaining
+# another operator runtime).  This gate validates the current checkout; retaining
 # that override makes paths.repo_root() escape the worktree even though the
 # test PYTHONPATH is correct.
 unset PSC_REPO_ROOT

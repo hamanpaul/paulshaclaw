@@ -10,9 +10,10 @@
 ## 1. 適用範圍
 
 - 本 repo `paulshaclaw`（operator shell）。
-- 記憶平面 `paulsha-hippo` 與治理平面 `paulsha-cortex` 是**外部依賴**，由各自 repo 的 release
-  lifecycle 管理；本 repo 的 release artifact 透過 `pyproject.toml` 的 `git+<SHA>` pin 引回，
-  不在本文定義的發布邊界內。
+- 記憶平面 `paulsha-hippo` 是**外部依賴**，由該 repo 的 release lifecycle 管理；本 repo 的
+  release artifact 透過 `pyproject.toml` 的 `git+<SHA>` pin 引回，不在本文定義的發布邊界內。
+- 編排（`paulsha-thala`）不是 Python 依賴：本 repo 只連它的唯讀 consumer socket。Thala M6 起
+  依賴閉包不得含 `paulsha-cortex`（`scripts/release-artifacts.sh` 與 CI 會驗證）。
 
 ## 2. 版本來源與一致性契約（A）
 
@@ -114,16 +115,14 @@
 
 **End-user 系統前置含 `git`（#325）**：§5.2 的 `git+<url>@<SHA>` direct reference 讓 pip 在安裝
 wheel 時必須呼叫系統 `git` binary；README §A 前置段與 pipx 段須明列 `git`，release notes／安裝說明
-不得只寫「pip 會自動拉 hippo/cortex」而省略此前置。
+不得只寫「pip 會自動拉 hippo」而省略此前置。
 
 ### 5.2 實測依據
 
-`pyproject.toml` 對 `paulsha-hippo` / `paulsha-cortex` 是 `git+<url>@<SHA>` 形式的
-direct reference：
+`pyproject.toml` 對 `paulsha-hippo` 是 `git+<url>@<SHA>` 形式的 direct reference：
 
 ```
 Requires-Dist: paulsha-hippo @ git+https://github.com/hamanpaul/paulsha-hippo@<40 字元 SHA>
-Requires-Dist: paulsha-cortex @ git+https://github.com/hamanpaul/paulsha-cortex@<40 字元 SHA>
 ```
 
 （SHA 以 `pyproject.toml` 當下的 pin 為準，本節只說明 direct-reference 的形式，不重複記錄會隨升 pin 過期的值。）
@@ -138,7 +137,7 @@ metadata 確實帶有 direct URL `Requires-Dist`。PyPI 上傳政策**不接受 
 **絕對不可**為了能發 PyPI 而把 plane dependencies 偷偷改成浮動 branch/tag 或省略 SHA pin。
 `pyproject.toml` 的 `git+SHA` pin 是 immutable dependency 的來源，改動會破壞可重現性，
 違反 issue #280 明文禁止。若未來要上 registry，應另開 cross-repo child issues 處理
-hippo/cortex 的 package publication，不在本 umbrella 內隱性擴張。
+hippo 的 package publication，不在本 umbrella 內隱性擴張。
 
 ### 5.4 升級路徑
 
@@ -172,37 +171,34 @@ psc_install_python="$(pipx environment --value PIPX_LOCAL_VENVS)/paulshaclaw/bin
 "$psc_install_python" -I -B - <<'PY'
 import importlib
 import importlib.metadata
-import json
+import importlib.util
 from pathlib import Path
 import sys
 
 print("python:", sys.executable)
 for package, module in (("paulshaclaw", "paulshaclaw"),
-                        ("paulsha-cortex", "paulsha_cortex"),
                         ("paulsha-hippo", "paulsha_hippo")):
     origin = Path(importlib.import_module(module).__file__).resolve()
     print(package, importlib.metadata.version(package), origin)
     print("inside installed prefix:", origin.is_relative_to(Path(sys.prefix)))
-from paulsha_cortex.control.client import read_status
-status = read_status()
-print(json.dumps({"schema_version": status.get("schema_version"),
-                  "updated_at": status.get("updated_at"),
-                  "degraded": status.get("degraded"),
-                  "counts": {key: len(status.get(key, [])) for key in
-                             ("ready", "in_flight", "attention", "recent_done")}}))
+print("paulsha-cortex absent:", importlib.util.find_spec("paulsha_cortex") is None)
+from paulshaclaw.thala.monitor import ThalaMonitorClient
+from paulshaclaw.thala.poller import query_jobs_view
+view = query_jobs_view(ThalaMonitorClient.from_env(), max_inspects=0, deadline_seconds=3)
+print("thala:", view.state, "open:", view.open_count, "protocol:", view.supported_protocol)
 PY
 ```
 
-`control.client.read_status()` 是此版本支援的公開 control API；不可把未提供的
-`paulsha_cortex.sdk` namespace 當成已驗證。`degraded=true` 表示資料不可用，需依 Cortex
-診斷；`updated_at` 是 snapshot 時間，不是執行成功證據。上例刻意不輸出完整 snapshot、
-environment、token、工作內容或帳號資訊；分享結果時將家目錄匿名化。
+狀態查詢走 Thala 的唯讀 consumer socket，執行前先設 `PSC_THALA_CONSUMER_SOCKET`（見 README §E）。
+`thala: ok` 表示連得上且協定相容；`not_configured`、`unavailable`、`incompatible` 或 `degraded`
+依 README §E 診斷（含所需的 Thala 版本）。`paulsha-cortex absent: False` 表示這個 venv 還留著舊版的
+套件，依 README §D 停用舊 units 並移除。上例刻意不輸出 claim 內容、environment、token 或帳號資訊；
+分享結果時將家目錄匿名化。
 
-唯讀 CLI 對照是 `psc coordinator status` 與 `cortex status`；bot 的 `/manager status`
-是聊天命令，不是這兩個 CLI 的 `manager status` 子命令。不要為查版本執行裸 `psc`
-或 `paulshaclaw`：它們會啟動及接管 operator shell。此 smoke 證明安裝可 import 與讀取
-control snapshot，不代表現有常駐服務已載入此版本。更新／回滾仍由 operator 明確使用
-驗過 checksum 的 wheel，依 §6 與 §9 的啟動契約處理；不新增自動下載或升級權威。
+bot 的 `/manager status` 是聊天命令，與上例查同一個 socket；`psc coordinator|deck|monitor` 已退役，
+只印指引。不要為查版本執行裸 `psc` 或 `paulshaclaw`：它們會啟動及接管 operator shell。
+此 smoke 證明安裝可 import 與查詢 Thala，不代表現有常駐服務已載入此版本。更新／回滾仍由 operator
+明確使用驗過 checksum 的 wheel，依 §6 與 §9 的啟動契約處理；不新增自動下載或升級權威。
 
 
 ## 7. 相關檔案
@@ -387,10 +383,8 @@ rm -f ~/.config/paulshaclaw/demo-agent.secret.env \
 ```
 
 清理前請先確認該 instance 確非你實際使用的部署；若有意保留的 state/secret 內容，
-先備份再刪。`~/.agents/core/runtime/cortex-manager.env` 若被 `scripts/start.sh`
-改寫成錯誤的 `PSC_REPO_ROOT`，以 paulsha-cortex checkout 下重新跑
-`python -m paulsha_cortex.cli install service` 導正（#285 問題 B 的 start.sh 側已加
-fail-closed 檢查，不會再覆寫指向別 repo 的 env）。
+先備份再刪。`~/.agents/core/runtime/cortex-manager.env` 是 Thala M6 前舊治理平面的設定，
+`scripts/start.sh` 已不再讀寫它（#285 問題 B 隨之消失）；舊 units 的停用步驟見 README §D。
 
 ### 8.9 template 預檢、失敗報告與 installed-wheel 邊界（#326）
 
@@ -486,20 +480,14 @@ lock 檔：`paulshaclaw-start.lock`，路徑解析順序 `PSC_START_LOCK` >
 
 ### 9.5 release 路徑與 dev 路徑的明確差異裁決
 
-- release supervisor **不跑 `cortex install service`**：該動作綁 repo checkout
-  （`--repo-root`），屬治理面部署。release 路徑只做偵測（`manager.lock` flock
-  探測＋monitor pgrep），缺者以本 venv 起 local fallback。
+- 兩條路徑都**不安裝、不偵測、不啟動**任何編排平面服務（Thala M6）；編排由 Thala 自己的
+  部署流程管理。
 - `paulshaclaw` 執行期**不讀 repo 工作樹**：全程 `sys.executable`＋安裝 venv
   內套件（`tests/test_launcher_cli.py` 以原始碼掃描釘住）。
 - dev 路徑 `scripts/start.sh`＋`service-*.sh` 定位不變；start.sh 偵測到既有
   實例由「拒絕啟動」改為呼叫共用模組 `-m paulshaclaw.launcher.lock takeover`
   接管後重取鎖。
-- **僅 `paulshaclaw` 指令（release 路徑）**：cortex fallback（monitor／
-  manager）起不來、或啟動前就退出＝degraded 啟動（#346）：記錄警告並於
-  stderr 印出訊息與對應 log 路徑，cockpit 退出後再印一次摘要，cockpit（或
-  `--no-cockpit` 下常駐前景的 operator shell）仍照常啟動；不再 fail-closed。
-  **dev 路徑 `scripts/start.sh` 未變**：`verify_cortex_fallback_alive` 仍
-  fail-closed（`start.sh:578 verify_cortex_fallback_alive || exit 1`，
-  `tests/test_start_sh_cortex_fallback.py` 釘住 rc=1）。release 路徑其他
-  fail-closed 條款（start lock 接管、telegram 半套設定、`run_cockpit` 缺
-  TMUX_PANE）不變。
+- cortex fallback 與它的 degraded 啟動規則（#346）隨 Thala M6 移除。Thala 連不上時 operator
+  shell 照常啟動，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded（README §E）。
+- release 路徑的 fail-closed 條款（start lock 接管、telegram 半套設定或未在期限內就緒、
+  `run_cockpit` 缺 TMUX_PANE）不變；dream 與 cost 提早退出不擋啟動，只記在各自的 log。

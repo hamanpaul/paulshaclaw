@@ -2,12 +2,13 @@
 
 新版 JOBS（paulshaclaw/cockpit/jobs_panel.JobsPanel）是可 focus 的 Tree，
 取代舊的不可互動 Static——這裡驗證的是「操作起來對不對」，內容渲染的斷言
-在 tests/test_stage11_operator_cockpit.py 已覆蓋，不重複。
+在 tests/test_cockpit_thala_jobs.py 已覆蓋，不重複。
 """
 from __future__ import annotations
 
+import time
 import unittest
-from types import SimpleNamespace
+from unittest.mock import patch
 
 try:
     from textual.app import App as _TextualApp
@@ -18,7 +19,10 @@ except Exception:  # pragma: no cover - textual 未安裝時整檔跳過
 
 from paulshaclaw.cockpit.app import CockpitApp
 from paulshaclaw.cockpit.actions import LayoutActionService
+from paulshaclaw.cockpit.help import HelpModal
+from paulshaclaw.cockpit.manager_panel import ManagerModal
 from paulshaclaw.cockpit.models import PaneRecord
+from thala_fake_monitor import StaticJobsPoller, claim_status, jobs_view_from
 
 
 def pane_record(
@@ -59,7 +63,8 @@ DEFAULT_PANES = (
 )
 
 
-def make_app(*, manager_status=None, panes=DEFAULT_PANES, **extra) -> CockpitApp:
+def make_app(*, jobs_view=None, panes=DEFAULT_PANES, **extra) -> CockpitApp:
+    view = jobs_view if jobs_view is not None else jobs_view_from([])
     app = CockpitApp.from_snapshot(
         panes=panes,
         cockpit_pane_id="%0",
@@ -67,45 +72,41 @@ def make_app(*, manager_status=None, panes=DEFAULT_PANES, **extra) -> CockpitApp
         jobs_by_pane={},
         actions=LayoutActionService(),
         pane_loader=lambda *, cockpit_pane_id: panes,
+        jobs_poller=StaticJobsPoller(view),
         **extra,
-    )
-    status = manager_status if manager_status is not None else {"degraded": False}
-    app.manager_client = SimpleNamespace(
-        read_status=lambda: status, submit_request=lambda *a, **k: None
     )
     return app
 
 
-def _ready_group_status(count: int) -> dict:
-    """`count` 個互不相干的 slice——各自成一群，state 皆為 routine 的 ready，
-    不會觸發 needs_human 排序或預設展開，方便單純驗證捲動/游標移動。"""
-    return {"ready": [f"routine-slice-{index}" for index in range(count)], "degraded": False}
+def _ready_group_status(count: int):
+    """`count` 個互不相干、沒有 job 的 claim——各自一個葉節點，方便單純驗證捲動/游標移動。"""
+    return jobs_view_from([claim_status(f"claim-routine-{index:02d}") for index in range(count)])
 
 
-def _multi_phase_status() -> dict:
-    """單一 workflow 的兩個 phase：收成一群、非 needs_human，預設應收合。"""
-    return {
-        "ready": [
-            {"slice_id": "wf-aaaaaaaaaa-subagent-build", "state": "ready"},
-            {"slice_id": "wf-aaaaaaaaaa-code-review", "state": "ready"},
+def _multi_phase_status():
+    """一個 claim 同時有執行中與等待啟動的 job：執行中的 claim 預設展開。"""
+    return jobs_view_from(
+        [
+            claim_status(
+                "claim-running",
+                running_jobs=[{"job": "job-1", "attempt": 1}],
+                pending_launch=[{"job": "job-2", "attempt": 1}],
+            )
+        ]
+    )
+
+
+def _needs_human_status():
+    """待主 agent 回答且帶 thala 原因字串：預設收合，展開後看得到原因行。"""
+    return jobs_view_from(
+        [
+            claim_status(
+                "claim-needs-answer",
+                rendered={"actions": ["candidate-worktree-dirty：需人工確認"], "action_attempts": [None]},
+            )
         ],
-        "degraded": False,
-    }
-
-
-def _needs_human_status() -> dict:
-    """單筆 needs_human 帶 reason/next_actions：預設應展開且 detail child 可見。"""
-    return {
-        "attention": [
-            {
-                "slice_id": "slice-needs-human",
-                "job_state": "exited",
-                "reason": "candidate-worktree-dirty",
-                "next_actions": ["retry-build"],
-            }
-        ],
-        "degraded": False,
-    }
+        [["claim-needs-answer", {"final_approval": "ship-1"}]],
+    )
 
 
 async def _tab_until(pilot, app, target_id: str, *, max_presses: int = 6) -> bool:
@@ -125,7 +126,7 @@ async def _tab_until(pilot, app, target_id: str, *, max_presses: int = 6) -> boo
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsFocusTests(unittest.IsolatedAsyncioTestCase):
     async def test_tab_cycles_focus_into_jobs_panel_and_back(self) -> None:
-        app = make_app(manager_status=_ready_group_status(3))
+        app = make_app(jobs_view=_ready_group_status(3))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             self.assertEqual(getattr(app.focused, "id", None), "work-list")
@@ -137,7 +138,7 @@ class JobsFocusTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(reached_work, "再 tab 下去應該會輪回 #work-list")
 
     async def test_click_on_jobs_panel_moves_focus(self) -> None:
-        app = make_app(manager_status=_ready_group_status(3))
+        app = make_app(jobs_view=_ready_group_status(3))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             self.assertEqual(getattr(app.focused, "id", None), "work-list")
@@ -151,7 +152,7 @@ class JobsFocusTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsKeyboardRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_down_in_jobs_panel_moves_tree_cursor_not_work_selection(self) -> None:
-        app = make_app(manager_status=_ready_group_status(5))
+        app = make_app(jobs_view=_ready_group_status(5))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
@@ -169,7 +170,7 @@ class JobsKeyboardRoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_down_in_work_list_still_moves_work_selection(self) -> None:
         """既有行為不回歸：WORK 有 focus 時 down 仍動 WORK 選擇。"""
-        app = make_app(manager_status=_ready_group_status(2))
+        app = make_app(jobs_view=_ready_group_status(2))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             self.assertEqual(getattr(app.focused, "id", None), "work-list")
@@ -183,17 +184,17 @@ class JobsKeyboardRoutingTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsExpandCollapseTests(unittest.IsolatedAsyncioTestCase):
-    async def test_enter_toggles_expand_on_multi_phase_group(self) -> None:
-        """#322 回溯：非 needs_human 的多 phase 群預設展開（契約：群層預設展開，
-        recent_done 除外）。三軸行已是葉、enter 不觸發群 toggle，需先 down 把游標
-        落回群節點，再按 enter 收／展開（Tree 原生 toggle）。"""
-        app = make_app(manager_status=_multi_phase_status())
+    async def test_enter_toggles_expand_on_running_claim(self) -> None:
+        """執行中的 claim 預設展開（job 子節點可見）；job 是葉、enter 不觸發 toggle，
+        需先 down 把游標落到 claim 節點，再按 enter 收／展開（Tree 原生 toggle）。"""
+        app = make_app(jobs_view=_multi_phase_status())
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
             (group_node,) = jobs.root.children
-            # 群層預設展開（让工作列可見）。
+            # 執行中的 claim 預設展開（job 子節點可見）。
             self.assertTrue(group_node.is_expanded)
+            self.assertEqual(len(group_node.children), 2)
 
             await _tab_until(pilot, app, "global-jobs")
             await pilot.pause()
@@ -209,14 +210,14 @@ class JobsExpandCollapseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(group_node.is_expanded)
 
     async def test_needs_human_group_defaults_collapsed_until_operator_expands(self) -> None:
-        app = make_app(manager_status=_needs_human_status())
+        app = make_app(jobs_view=_needs_human_status())
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
             (group_node,) = jobs.root.children
 
             self.assertFalse(group_node.is_expanded)
-            self.assertTrue(len(group_node.children) >= 1, "needs_human 群應該掛出 detail child")
+            self.assertTrue(len(group_node.children) >= 1, "待回答的 claim 應該掛出原因 child")
             await _tab_until(pilot, app, "global-jobs")
             await pilot.pause()
             await pilot.press("down")  # 游標從根落到群節點
@@ -232,8 +233,8 @@ class JobsExpandCollapseTests(unittest.IsolatedAsyncioTestCase):
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsScrollingTests(unittest.IsolatedAsyncioTestCase):
     async def test_scrolling_past_max_height_advances_scroll_offset(self) -> None:
-        # max_height 展開態是 12：25 個各自成群的 slice 保證超過一頁，逼出橫/直向捲動。
-        app = make_app(manager_status=_ready_group_status(25))
+        # max_height 展開態是 12：25 個 claim 保證超過一頁，逼出直向捲動。
+        app = make_app(jobs_view=_ready_group_status(25))
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
@@ -245,3 +246,128 @@ class JobsScrollingTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
 
             self.assertGreater(jobs.scroll_offset.y, 0)
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class StatusCardLiteralTextTests(unittest.IsolatedAsyncioTestCase):
+    """`m` 狀態卡原樣顯示 thala 文字：方括號不是 rich markup（終審 #5）。"""
+
+    async def _open_card(self, pilot, app) -> str:
+        await pilot.press("m")
+        await pilot.pause()
+        return self._card_text(app)
+
+    @staticmethod
+    def _card_text(app) -> str:
+        return str(app.screen.query_one("#manager-modal").renderable)
+
+    async def test_view_stale_mark_is_visible_on_the_card(self) -> None:
+        app = make_app(jobs_view=jobs_view_from([claim_status("claim-stale", view_stale=True)]))
+        async with app.run_test(size=(100, 40)) as pilot:
+            text = await self._open_card(pilot, app)
+            self.assertIn("- claim-stale [view 落後] ", text)
+
+    async def test_bracketed_reason_neither_disappears_nor_crashes(self) -> None:
+        def view(reason: str):
+            return jobs_view_from([claim_status("claim-a", rendered={"actions": [reason]})])
+
+        app = make_app(jobs_view=view("等待 [review] 完成 [/x]"))
+        async with app.run_test(size=(100, 40)) as pilot:
+            text = await self._open_card(pilot, app)
+            self.assertIn("↳ 等待 [review] 完成 [/x]", text)
+            # 開著時更新內容（update 路徑）同樣原樣顯示。
+            app.jobs_poller.view = view("改成 [build] 失敗 [/y]")
+            app._refresh_manager_panel()
+            self.assertIn("↳ 改成 [build] 失敗 [/y]", self._card_text(app))
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class RefreshTickUnderModalTests(unittest.IsolatedAsyncioTestCase):
+    """`m`／`?` 開著時遇到週期刷新：cockpit 不得結束，主畫面照常更新（終審 #6）。"""
+
+    MODALS = (("m", ManagerModal), ("question_mark", HelpModal))
+
+    async def test_refresh_timer_does_not_end_the_app_while_a_modal_is_open(self) -> None:
+        for key, modal in self.MODALS:
+            with self.subTest(modal=modal.__name__):
+                app = make_app(jobs_view=_ready_group_status(2))
+                with patch("paulshaclaw.cockpit.app.REFRESH_INTERVAL_SECONDS", 0.05):
+                    async with app.run_test(size=(100, 40)) as pilot:
+                        await pilot.press(key)
+                        await pilot.pause()
+                        self.assertIsInstance(app.screen, modal)
+                        with patch.object(app, "_refresh_manager_panel") as refresh_card:
+                            await pilot.pause(0.3)
+                        self.assertTrue(app.is_running)
+                        self.assertIsNone(app._exception)
+                        self.assertIsInstance(app.screen, modal)
+                        # JOBS 之後的狀態卡刷新也有執行到。
+                        self.assertGreaterEqual(refresh_card.call_count, 1)
+
+    async def test_jobs_failure_does_not_skip_the_card_or_end_the_app(self) -> None:
+        app = make_app(jobs_view=_ready_group_status(2))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            with (
+                patch.object(app, "_refresh_jobs_panel", side_effect=RuntimeError("boom")),
+                patch.object(app, "_refresh_manager_panel") as refresh_card,
+            ):
+                app._on_refresh_tick()
+            refresh_card.assert_called_once_with()
+
+    async def test_main_screen_keeps_updating_under_a_modal(self) -> None:
+        """刷新時 modal 開著：WORK 與 JOBS 仍寫到主畫面，關閉後不會停在舊清單。"""
+        for key, modal in self.MODALS:
+            with self.subTest(modal=modal.__name__):
+                panes = [*DEFAULT_PANES]
+                app = make_app(jobs_view=_ready_group_status(2))
+                app.pane_loader = lambda *, cockpit_pane_id: tuple(panes)
+                async with app.run_test(size=(100, 40)) as pilot:
+                    await pilot.pause()
+                    work = app.query_one("#work-list")
+                    jobs = app.query_one("#global-jobs")
+                    self.assertEqual([item.pane_id for item in work.children], ["%1", "%2", "%3"])
+                    await pilot.press(key)
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, modal)
+
+                    panes[-1] = pane_record("%9", title="new", top=38, height=12)
+                    app.jobs_poller.view = _ready_group_status(5)
+                    app._on_refresh_tick()
+                    await pilot.pause()
+                    self.assertEqual(str(jobs.border_title), "JOBS · 5 open")
+                    self.assertEqual(len(jobs.root.children), 5)
+
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    self.assertNotIsInstance(app.screen, modal)
+                    self.assertEqual([item.pane_id for item in work.children], ["%1", "%2", "%9"])
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class FreshnessAtRenderTimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ages_keep_growing_between_polls_in_the_tree_and_on_the_card(self) -> None:
+        """輪詢間隔 600 秒時同一份結果會重畫很多次；推導時間不得停在取得當下（終審 #3）。"""
+        fetched = int(time.time()) - 600
+        view = jobs_view_from([claim_status("claim-a", derived_unix=fetched - 5)], now=fetched)
+        self.assertEqual(view.claims[0].freshness, "推導 5s前")  # 取得當下
+        app = make_app(jobs_view=view)
+
+        def row() -> str:
+            return str(app.query_one("#global-jobs").root.children[0].label)
+
+        def card() -> str:
+            return str(app.screen.query_one("#manager-modal").renderable)
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self.assertIn("推導 10m前", row())
+            with patch("paulshaclaw.cockpit.app.time.time", return_value=fetched + 7_200.0):
+                app._on_refresh_tick()
+                self.assertIn("推導 2h前", row())
+                app.action_manager_panel()
+                await pilot.pause()
+                self.assertIn("推導 2h前", card())
+            with patch("paulshaclaw.cockpit.app.time.time", return_value=fetched + 86_400.0):
+                app._on_refresh_tick()
+                self.assertIn("推導 1d前", card())

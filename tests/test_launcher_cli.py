@@ -29,7 +29,7 @@ def test_pyproject_declares_both_entry_points() -> None:
     scripts = payload["project"]["scripts"]
     assert scripts["paulshaclaw"] == "paulshaclaw.launcher.cli:main"
     assert scripts["psc"] == "paulshaclaw.cli:main"
-    # 兩個入口語意不同（正式啟動 vs cortex dispatcher），必須並存且互異。
+    # 兩個入口語意不同（正式啟動 vs 相容 dispatcher），必須並存且互異。
     assert scripts["paulshaclaw"] != scripts["psc"]
 
 

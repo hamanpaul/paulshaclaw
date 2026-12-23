@@ -5,12 +5,8 @@ import ast
 import sys
 from pathlib import Path
 
-ALLOWED_CORTEX_IMPORTS = frozenset(
-    {
-        "paulsha_cortex.control.client",
-        "paulsha_cortex.cli",
-    }
-)
+#: Thala M6（WP-C9）：舊治理平面套件一律禁止 import（不再有白名單）。
+LEGACY_ORCHESTRATION_PACKAGE = "paulsha" + "_cortex"
 BANNED_REPO_SURFACES = frozenset({"persona", "coordinator", "control", "deck", "monitor"})
 SCAN_ROOTS = ("paulshaclaw", "scripts")
 
@@ -27,8 +23,8 @@ def _legacy_surface(name: str) -> str | None:
 
 def _check_absolute_import(name: str, rel_path: Path, lineno: int) -> list[str]:
     offenders: list[str] = []
-    if name.startswith("paulsha_cortex") and name not in ALLOWED_CORTEX_IMPORTS:
-        offenders.append(f"{rel_path}:{lineno}: disallowed paulsha_cortex import {name}")
+    if name == LEGACY_ORCHESTRATION_PACKAGE or name.startswith(LEGACY_ORCHESTRATION_PACKAGE + "."):
+        offenders.append(f"{rel_path}:{lineno}: legacy orchestration-plane import {name}")
     if name.startswith("paulsha_hippo"):
         offenders.append(f"{rel_path}:{lineno}: runtime paulsha_hippo import {name}")
     surface = _legacy_surface(name)

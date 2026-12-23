@@ -36,12 +36,9 @@ from paulshaclaw.cockpit.app import (
     _ellipsize_middle,
     _fit_trailer,
     _pad_display,
-    group_job_rows,
-    slices_from_status,
 )
-# jobs_panel 是 JOBS 面板的 Tree 化實作（純函式鏈 + widget），本檔的 JOBS 斷言
-# 直接對它取值，不再繞經 app.py 的行預算渲染（那套機制已被捲動取代，見 #264 UX 改版）。
-from paulshaclaw.cockpit.jobs_panel import build_jobs_nodes
+from paulshaclaw.thala.view import STATE_UNAVAILABLE, unavailable_view
+from thala_fake_monitor import StaticJobsPoller, claim_status, jobs_view_from, runtime_view
 
 
 def _flatten_node_text(node) -> str:
@@ -56,7 +53,7 @@ def _flatten_nodes(nodes) -> str:
     return "\n".join(_flatten_node_text(node) for node in nodes)
 from paulshaclaw.cockpit.help import HelpModal
 from paulshaclaw.cockpit.manager_panel import ManagerModal
-from paulshaclaw.cockpit.models import JobGroup, JobRow, JobSummary, PaneRecord, SlotAnchor
+from paulshaclaw.cockpit.models import JobSummary, PaneRecord, SlotAnchor
 from paulshaclaw.cockpit.store import CockpitState, choose_startup_slot
 from paulshaclaw.cockpit.tmux import (
     TmuxClient,
@@ -65,8 +62,6 @@ from paulshaclaw.cockpit.tmux import (
     derive_summary,
     parse_list_panes,
 )
-from paulsha_cortex.control import constants, contract
-from paulsha_cortex.coordinator import manager_daemon
 
 
 def pane_record(
@@ -169,370 +164,9 @@ class Stage11StateTests(unittest.TestCase):
         self.assertEqual(panes[1].left, 120)
         self.assertEqual(panes[1].width, 120)
 
-    def test_slices_from_status_flattens_manager_sections(self) -> None:
-        rows = slices_from_status(
-            {
-                "in_flight": [{"slice_id": "slice-run", "state": "running"}],
-                "ready": ["slice-ready"],
-                "held": [{"slice_id": "slice-held", "reasons": ["needs-review"]}],
-                "attention": [{"slice_id": "slice-attn", "reason": "gate-failed"}],
-                "recent_done": [{"slice_id": "slice-done", "gate_status": "passed"}],
-            }
-        )
-
-        self.assertEqual(
-            rows,
-            (
-                JobRow("slice-run", "running", "in_flight"),
-                JobRow("slice-ready", "ready", "ready"),
-                JobRow("slice-held", "blocked", "held", reason="needs-review"),
-                JobRow("slice-attn", "attention", "attention", reason="gate-failed", needs_human=True),
-                JobRow("slice-done", "passed", "recent_done"),
-            ),
-        )
-
-    def test_slices_from_status_returns_empty_on_degraded_or_missing_keys(self) -> None:
-        self.assertEqual(slices_from_status({"degraded": True, "degraded_reason": "manager-offline"}), ())
-        self.assertEqual(slices_from_status({}), ())
-
     # --- #264：JOBS 要看得出「這是什麼 job」「為什麼卡住」「下一步做什麼」 ---
 
-    def test_attention_row_carries_reason_actions_and_job_identity(self) -> None:
-        """attention 條目本來就帶 reason/next_actions/builder_job_id，不可在攤平時丟掉。"""
-        (row,) = slices_from_status(
-            {
-                "attention": [
-                    {
-                        "slice_id": "add-cortex-version-flag-build",
-                        "job_state": "exited",
-                        "reason": "candidate-worktree-dirty",
-                        "next_actions": ["retry-build", "abandon", "retry-verify"],
-                        "builder_job_id": "add-cortex-version-flag-build-56",
-                        "target_branch": "feature/add-cortex-version-flag-build",
-                    }
-                ]
-            }
-        )
-
-        self.assertEqual(row.state, "exited")
-        self.assertEqual(row.reason, "candidate-worktree-dirty")
-        self.assertEqual(row.next_actions, ("retry-build", "abandon", "retry-verify"))
-        self.assertEqual(row.job_id, "add-cortex-version-flag-build-56")
-        self.assertEqual(row.branch, "feature/add-cortex-version-flag-build")
-        self.assertTrue(row.needs_human)
-        # 卡在 attention = slice 還沒完成、被人工動作擋住。
-        self.assertEqual(row.human_state, "阻塞中")
-        self.assertIn("candidate-worktree-dirty", row.detail_line)
-        self.assertIn(
-            "cortex slice-action add-cortex-version-flag-build "
-            "retry-build|abandon|retry-verify --actor $USER",
-            row.detail_line,
-        )
-
-    def test_workflow_run_detail_line_shows_next_actions_not_slice_action(self) -> None:
-        """#322 回溯：workflow_run needs_human 行走 ``cortex work``（非 slice-action），
-        但 fail-closed 的必要參數 detail 通常不附——故 detail 只給 next_actions + run_id，
-        不產生可複製卻會失敗的 ``cortex slice-action`` 命令。"""
-        (row,) = slices_from_status(
-            {
-                "in_flight": [
-                    {
-                        "kind": "workflow_run",
-                        "work_id": "wf-abc123-build",
-                        "current_phase": "build",
-                        "run_id": "run-xyz",
-                        "repo": "hamanpaul/paulsha-cortex",
-                        "gate_state": "needs_human",
-                        "next_actions": ["retry-build", "abandon"],
-                    }
-                ]
-            }
-        )
-        self.assertTrue(row.needs_human)
-        self.assertEqual(row.kind, "workflow_run")
-        self.assertIn("retry-build|abandon", row.detail_line)
-        self.assertIn("run-xyz", row.detail_line)
-        self.assertNotIn("cortex slice-action", row.detail_line)
-
-    def test_claim_phase_detail_line_marks_not_dispatched(self) -> None:
-        """#322 回溯：claim（派工前）needs_human 行的 detail 標「尚未派工」，勿誤判成
-        manager 正在跑；也不產生錯誤命令。"""
-        row = JobRow(
-            "wf-abc-build",
-            "claim",
-            "in_flight",
-            phase="claim",
-            reason="manager 在排程",
-            needs_human=True,
-        )
-        self.assertTrue(row.is_pending_claim)
-        self.assertIn("尚未派工", row.detail_line)
-        self.assertNotIn("cortex slice-action", row.detail_line)
-
-    def test_recent_done_needs_human_reads_as_awaiting_decision(self) -> None:
-        """#264 回歸案例：`recent_done • needs_human` 是「跑完但 gate 沒過」，不是還在跑。"""
-        (row,) = slices_from_status(
-            {"recent_done": [{"slice_id": "wf-e13fa4daae-subagent-build", "gate_status": "needs_human"}]}
-        )
-
-        self.assertTrue(row.needs_human)
-        self.assertEqual(row.human_state, "待裁決")
-        # worktree/workflow 前綴降為次要，主顯示是看得懂的任務名。
-        self.assertEqual(row.display_name, "subagent-build")
-        self.assertEqual(group_job_rows((row,))[0].key, "wf-e13fa4daae")
-
-    def test_recent_done_row_uses_upstream_gate_reason_when_present(self) -> None:
-        """manager handoff manifest 已有 gate_reason；上游一旦帶上來就要直接用。"""
-        (row,) = slices_from_status(
-            {
-                "recent_done": [
-                    {
-                        "slice_id": "wf-e13fa4daae-subagent-build",
-                        "gate_status": "needs_human",
-                        "gate_reason": "pinned-input-mismatch",
-                        "job_id": "wf-e13fa4daae-subagent-build-7",
-                        "branch": "feature/wf-e13fa4daae",
-                    }
-                ]
-            }
-        )
-
-        self.assertEqual(row.reason, "pinned-input-mismatch")
-        self.assertEqual(row.job_id, "wf-e13fa4daae-subagent-build-7")
-        self.assertEqual(row.branch, "feature/wf-e13fa4daae")
-        self.assertIn("pinned-input-mismatch", row.detail_line)
-
-    def test_needs_human_without_reason_says_so_instead_of_rendering_a_blank_row(self) -> None:
-        """驗收條件：缺 reason／action 時要明說是上游沒給，不能產生無意義的狀態列。"""
-        row = JobRow("wf-e13fa4daae-subagent-build", "needs_human", "recent_done", needs_human=True)
-
-        self.assertEqual(row.detail_line, "上游未帶 reason／next_actions（manager status 契約缺口）")
-
-    def test_needs_human_with_reason_but_no_actions_points_at_the_manifest(self) -> None:
-        row = JobRow(
-            "wf-e13fa4daae-subagent-build",
-            "needs_human",
-            "recent_done",
-            reason="pinned-input-mismatch",
-            needs_human=True,
-        )
-
-        self.assertIn("pinned-input-mismatch", row.detail_line)
-        self.assertIn("無可執行 action", row.detail_line)
-
-    def test_non_needs_human_row_has_no_detail_line(self) -> None:
-        self.assertEqual(JobRow("slice-ready", "ready", "ready").detail_line, "")
-
-    def test_held_row_carries_dependency_reasons_but_is_not_needs_human(self) -> None:
-        """held 是依賴未滿足，會自己解開；不可混進「等人工」而稀釋真正要人看的列。"""
-        (row,) = slices_from_status(
-            {
-                "held": [
-                    {
-                        "slice_id": "fix-dispatch-98-adversarial-review",
-                        "reasons": ["dispatch-hold", "deps-unsatisfied:fix-dispatch-98-code-review"],
-                    }
-                ]
-            }
-        )
-
-        self.assertEqual(row.state, "blocked")
-        self.assertFalse(row.needs_human)
-        self.assertEqual(row.human_state, "")
-        self.assertEqual(row.detail_line, "")
-        self.assertEqual(row.reason, "dispatch-hold; deps-unsatisfied:fix-dispatch-98-code-review")
-
-    def test_group_job_rows_lifts_needs_human_above_routine_work(self) -> None:
-        """現場 status 有 51 列、其中 11 列等人工；照 section 原序排，等人的全被
-        ready／held 擠出畫面——面板高度有限，要人動手的必須排最前面。"""
-        rows = (
-            JobRow("ready-a", "ready", "ready"),
-            JobRow("held-a", "blocked", "held"),
-            JobRow("attn-a", "exited", "attention", needs_human=True),
-            JobRow("run-a", "running", "in_flight"),
-            JobRow("done-a", "needs_human", "recent_done", needs_human=True),
-            JobRow("ready-b", "ready", "ready"),
-        )
-
-        ordered = [group.key for group in group_job_rows(rows)]
-
-        self.assertEqual(ordered[:2], ["attn-a", "done-a"])
-        self.assertEqual(ordered[2], "run-a")
-        # 同群組內維持原本的 section 順序，畫面不會每次刷新就跳動。
-        self.assertEqual(ordered[3:], ["ready-a", "held-a", "ready-b"])
-
     # --- #264：同一 workflow 的多個 phase 收成一群 ---
-
-    def test_group_job_rows_folds_workflow_phases_into_one_group(self) -> None:
-        """現場一個 workflow 常有 3~4 個 phase 同時 needs_human，各佔一列會把
-        面板吃光：實測 51 列其實只有 22 群、11 筆 needs_human 只代表 6 件事。"""
-        rows = slices_from_status(
-            {
-                "recent_done": [
-                    {"slice_id": "wf-e13fa4daae-subagent-build", "gate_status": "needs_human"},
-                    {"slice_id": "wf-e13fa4daae-code-review", "gate_status": "needs_human"},
-                    {"slice_id": "wf-e13fa4daae-verification", "gate_status": "needs_human"},
-                    {"slice_id": "wf-2fa3d22552-subagent-build", "gate_status": "needs_human"},
-                ]
-            }
-        )
-
-        groups = group_job_rows(rows)
-
-        self.assertEqual([g.key for g in groups], ["wf-e13fa4daae", "wf-2fa3d22552"])
-        big = groups[0]
-        self.assertEqual(len(big.rows), 3)
-        self.assertEqual(big.state_label, "3 phase 全待裁決")
-        self.assertEqual(big.headline_state, "最近完成")
-        self.assertEqual(big.display_name, "wf-e13fa4daae")
-        self.assertTrue(groups[1].is_single)
-        self.assertEqual(groups[1].state_label, "待裁決")
-
-    def test_group_job_rows_folds_plain_work_phases_by_known_suffix(self) -> None:
-        """非 wf-* 的 work 也是同一組 phase（build / code-review / …），一樣要收攏。"""
-        rows = slices_from_status(
-            {
-                "ready": ["fix-dispatch-98-build"],
-                "held": [
-                    {"slice_id": "fix-dispatch-98-code-review", "reasons": ["deps-unsatisfied"]},
-                    {"slice_id": "fix-dispatch-98-verification", "reasons": ["deps-unsatisfied"]},
-                ],
-            }
-        )
-
-        (group,) = group_job_rows(rows)
-
-        self.assertEqual(group.key, "fix-dispatch-98")
-        self.assertEqual(len(group.rows), 3)
-        # state 不一致（ready + blocked）時不謊稱單一狀態。
-        self.assertEqual(group.state_label, "3 phase")
-
-    def test_group_state_label_names_the_state_when_all_phases_agree(self) -> None:
-        rows = slices_from_status(
-            {
-                "held": [
-                    {"slice_id": "fix-dispatch-98-code-review", "reasons": ["x"]},
-                    {"slice_id": "fix-dispatch-98-verification", "reasons": ["x"]},
-                ]
-            }
-        )
-
-        (group,) = group_job_rows(rows)
-
-        self.assertEqual(group.state_label, "2 phase blocked")
-
-    def test_group_keeps_unrecognised_slices_separate(self) -> None:
-        """認不得的命名各自成群——寧可多幾列，也不要把不相干的東西併在一起。"""
-        rows = (JobRow("alpha", "ready", "ready"), JobRow("beta", "ready", "ready"))
-
-        self.assertEqual([g.key for g in group_job_rows(rows)], ["alpha", "beta"])
-
-    def test_group_detail_line_is_reserved_for_work_that_needs_a_human(self) -> None:
-        """held 的 reasons 攤開實測可長到 500+ 字，會把真正等人的群擠掉；
-        第二行只留給要人動手的。"""
-        rows = slices_from_status(
-            {
-                "held": [
-                    {
-                        "slice_id": "fix-dispatch-98-code-review",
-                        "reasons": ["dispatch-hold", "deps-unsatisfied:fix-dispatch-98-build"],
-                    },
-                    {"slice_id": "fix-dispatch-98-verification", "reasons": ["dispatch-hold"]},
-                ]
-            }
-        )
-
-        (group,) = group_job_rows(rows)
-
-        self.assertFalse(group.needs_human)
-        self.assertEqual(group.detail_line, "")
-        self.assertEqual(group.note, "")
-
-    def test_group_detail_line_shares_a_common_reason_and_shortens_phase_names(self) -> None:
-        rows = slices_from_status(
-            {
-                "attention": [
-                    {"slice_id": "fix-dispatch-98-code-review", "reason": "candidate-dirty"},
-                    {"slice_id": "fix-dispatch-98-verification", "reason": "candidate-dirty"},
-                ]
-            }
-        )
-
-        (group,) = group_job_rows(rows)
-
-        # 共用前綴剝掉，只留辨識用的 phase 尾段。
-        self.assertEqual(group.detail_line, "candidate-dirty · code-review / verification")
-
-    def test_group_detail_line_lists_per_phase_when_reasons_differ(self) -> None:
-        rows = slices_from_status(
-            {
-                "attention": [
-                    {"slice_id": "fix-dispatch-98-code-review", "reason": "candidate-dirty"},
-                    {"slice_id": "fix-dispatch-98-verification", "reason": "pinned-input-mismatch"},
-                ]
-            }
-        )
-
-        (group,) = group_job_rows(rows)
-
-        self.assertEqual(
-            group.detail_line,
-            "code-review: candidate-dirty / verification: pinned-input-mismatch",
-        )
-
-    def test_group_note_flags_missing_reason_without_spending_a_line(self) -> None:
-        """缺 reason 仍要講，但不值得佔第二行——那一行要留給真的有下一步可做的群。"""
-        rows = slices_from_status(
-            {
-                "recent_done": [
-                    {"slice_id": "wf-e13fa4daae-subagent-build", "gate_status": "needs_human"},
-                    {"slice_id": "wf-e13fa4daae-code-review", "gate_status": "needs_human"},
-                ]
-            }
-        )
-
-        (group,) = group_job_rows(rows)
-
-        self.assertEqual(group.note, "原因未知")
-        self.assertEqual(group.detail_line, "")
-
-    def test_rows_carry_project_attribution_when_upstream_provides_it(self) -> None:
-        """manager 是跨 repo 派工的：現場 JOBS 上 10 筆 needs_human 全屬 paulsha-cortex，
-        paulshaclaw 一筆都沒有。不標 project，operator 不知道該去哪個 repo 動手。"""
-        rows = slices_from_status(
-            {
-                "attention": [
-                    {"slice_id": "attn-a", "repo": "hamanpaul/paulsha-cortex", "reason": "x"}
-                ],
-                "recent_done": [
-                    {
-                        "slice_id": "wf-e13fa4daae-subagent-build",
-                        "gate_status": "needs_human",
-                        "workflow_repo": "hamanpaul/paulsha-cortex",
-                    }
-                ],
-                "in_flight": [{"slice_id": "run-a", "repo": "hamanpaul/paulshaclaw"}],
-            }
-        )
-
-        by_id = {row.slice_id: row for row in rows}
-        self.assertEqual(by_id["attn-a"].repo, "hamanpaul/paulsha-cortex")
-        self.assertEqual(by_id["attn-a"].project, "paulsha-cortex")
-        # recent_done 走 workflow_repo 別名，同樣要認得。
-        self.assertEqual(by_id["wf-e13fa4daae-subagent-build"].project, "paulsha-cortex")
-        self.assertEqual(by_id["run-a"].project, "paulshaclaw")
-
-    def test_project_is_empty_when_upstream_omits_repo(self) -> None:
-        """上游還沒送 repo 前不可亂猜歸屬——寧可不顯示，也不能標錯 project。"""
-        (row,) = slices_from_status({"recent_done": [{"slice_id": "wf-x-build"}]})
-
-        self.assertEqual(row.repo, "")
-        self.assertEqual(row.project, "")
-
-    def test_display_name_keeps_plain_slice_ids_intact(self) -> None:
-        row = JobRow("add-cortex-version-flag-build", "exited", "attention")
-
-        self.assertEqual(row.display_name, "add-cortex-version-flag-build")
 
     def test_parse_list_panes_skips_malformed_numeric_fields(self) -> None:
         raw = "%0\tmain\t0\tcockpit\tpython\t0\t0\t120\t40\n%4\tmain\t1\tssh\tbash\tnan\t0\t120\t40\n"
@@ -771,10 +405,10 @@ class Stage11StateTests(unittest.TestCase):
             app._refresh_widgets()
             app._refresh_widgets()  # identical content -> list not rebuilt again
             self.assertEqual(widgets["#work-list"].clear.call_count, 1)
-            # JOBS 每個 tick 都經 set_groups 或 set_message 之一餵資料（見 jobs_panel 契約），
+            # JOBS 每個 tick 都經 set_nodes 或 set_message 之一餵資料（見 jobs_panel 契約），
             # 不再是直接 update() 一個 renderable。
             jobs_refresh_calls = (
-                widgets["#global-jobs"].set_groups.call_count
+                widgets["#global-jobs"].set_nodes.call_count
                 + widgets["#global-jobs"].set_message.call_count
             )
             self.assertGreaterEqual(jobs_refresh_calls, 2)
@@ -801,7 +435,7 @@ class Stage11StateTests(unittest.TestCase):
             pane_record("%4", session_name="main", title="ssh", command="bash", left=120, top=0, width=120, height=40),
         )
 
-    def _minimal_app(self, *, pane_loader=None) -> CockpitApp:
+    def _minimal_app(self, *, pane_loader=None, jobs_poller=None) -> CockpitApp:
         return CockpitApp.from_snapshot(
             panes=self._minimal_panes(),
             cockpit_pane_id="%0",
@@ -809,6 +443,7 @@ class Stage11StateTests(unittest.TestCase):
             jobs_by_pane={},
             actions=LayoutActionService(),
             pane_loader=pane_loader,
+            jobs_poller=jobs_poller or StaticJobsPoller(),
         )
 
     def _install_mutable_screen(self, app, initial=None) -> dict:
@@ -1098,18 +733,18 @@ class Stage11StateTests(unittest.TestCase):
 
         self.assertIn("tab: 切換面板", help_text)
         self.assertIn("c: 回 cockpit", help_text)
-        self.assertIn("m: manager", help_text)
+        self.assertIn("m: thala 狀態", help_text)
         self.assertIn("q: 離開", help_text)
-        self.assertIn("t: tick", help_text)
+        self.assertIn("t: tick（已停用）", help_text)
         self.assertIn("j: JOBS 收合", help_text)
         self.assertIn("question_mark: 說明", help_text)
         # tab 切換 focus，WORK／JOBS 各自的上下鍵/enter 語意要交代清楚。
         self.assertIn("tab 切換 WORK／JOBS focus", help_text)
         self.assertIn("WORK：↑↓ 選 pane，enter 或雙擊把選中的 pane 換到我面前", help_text)
-        self.assertIn("JOBS：↑↓ 移動節點，enter/space 展開或收合該群", help_text)
-        self.assertIn("JOBS 是可捲動的樹", help_text)
+        self.assertIn("JOBS：↑↓ 移動節點，enter/space 展開或收合該 claim", help_text)
+        self.assertIn("JOBS 以 claim 為中心", help_text)
 
-    def test_cockpit_app_imports_manager_client_without_coordinator_dependency(self) -> None:
+    def test_cockpit_app_has_no_legacy_orchestration_imports(self) -> None:
         tree = ast.parse(inspect.getsource(sys.modules["paulshaclaw.cockpit.app"]))
         imported = set()
         for node in ast.walk(tree):
@@ -1120,90 +755,41 @@ class Stage11StateTests(unittest.TestCase):
 
         legacy_prefix = ".".join(("paulshaclaw", "coordinator"))
         self.assertFalse(any(name.startswith(legacy_prefix) for name in imported))
+        legacy_plane = "_".join(("paulsha", "cortex"))
+        self.assertFalse(any(name.startswith(legacy_plane) for name in imported))
+        self.assertIn("paulshaclaw.thala.poller", imported)
 
-    def test_action_manager_panel_pushes_manager_modal_from_status(self) -> None:
-        app = self._minimal_app()
+    def test_action_manager_panel_pushes_thala_status_from_poller_cache(self) -> None:
+        view = jobs_view_from(
+            [claim_status("claim-a", running_jobs=[{"job": "job-1", "attempt": 1}])],
+            runtime=runtime_view(open_claims=1),
+        )
+        app = self._minimal_app(jobs_poller=StaticJobsPoller(view))
         self._install_mutable_screen(app, None)
         pushed: list[object] = []
         app.push_screen = pushed.append
-        app.manager_client = SimpleNamespace(
-            read_status=lambda: {
-                "updated_at": "2026-07-03T12:00:00+00:00",
-                "daemon": {"pid": 1234, "last_tick_at": "2026-07-03T11:59:00+00:00", "idle": False},
-                "ready": ["slice-a"],
-                "in_flight": [{"slice_id": "slice-b", "state": "running"}],
-                "recent_done": [{"slice_id": "slice-c", "gate_status": "passed"}],
-                "degraded": False,
-                "degraded_reason": None,
-            }
-        )
 
         app.action_manager_panel()
 
         self.assertEqual(len(pushed), 1)
         self.assertIsInstance(pushed[0], ManagerModal)
-        self.assertIn("slice-a", pushed[0].status_text)
+        self.assertIn("thala status", pushed[0].status_text)
+        self.assertIn("claim-a", pushed[0].status_text)
 
-    def test_action_manager_tick_starts_background_submit_before_refresh(self) -> None:
+    def test_action_manager_tick_is_disabled_and_starts_nothing(self) -> None:
         app = self._minimal_app()
         self._install_mutable_screen(app, None)
-        fake_client = SimpleNamespace(
-            submit_calls=[],
-            submit_request=lambda req_type, args, requested_by: fake_client.submit_calls.append((req_type, args, requested_by)) or "req-1",
-        )
-        started: list[dict[str, object]] = []
-
-        class FakeThread:
-            def __init__(self, *, target, daemon):
-                started.append({"target": target, "daemon": daemon, "started": False})
-
-            def start(self):
-                started[-1]["started"] = True
-
-        app.manager_client = fake_client
-        app.thread_factory = FakeThread
-        app.call_from_thread = lambda callback: callback()
-        app._after_manager_tick = Mock()
-
-        app.action_manager_tick()
-
-        self.assertEqual(fake_client.submit_calls, [])
-        self.assertEqual(len(started), 1)
-        self.assertTrue(started[0]["daemon"])
-        self.assertTrue(started[0]["started"])
-
-        started[0]["target"]()
-
-        self.assertEqual(fake_client.submit_calls, [("tick", {}, "cockpit")])
-        app._after_manager_tick.assert_called_once_with(None)
-
-    def test_action_manager_tick_surfaces_submit_error_and_refreshes(self) -> None:
-        app = self._minimal_app()
-        self._install_mutable_screen(app, None)
-        started: list[dict[str, object]] = []
-
-        class FakeThread:
-            def __init__(self, *, target, daemon):
-                started.append({"target": target, "daemon": daemon, "started": False})
-
-            def start(self):
-                started[-1]["started"] = True
-
-        def fail_submit(req_type, args, requested_by):
-            raise PermissionError("control root denied")
-
-        app.manager_client = SimpleNamespace(submit_request=fail_submit)
-        app.thread_factory = FakeThread
-        app.call_from_thread = lambda callback: callback()
         app.notify = Mock()
-        with patch.object(app, "_refresh_manager_panel") as refresh, patch.object(app, "_reconcile_state") as reconcile:
+        with patch("threading.Thread") as thread_cls, patch("subprocess.Popen") as popen, patch(
+            "subprocess.run"
+        ) as run:
             app.action_manager_tick()
-            started[0]["target"]()
 
+        thread_cls.assert_not_called()
+        popen.assert_not_called()
+        run.assert_not_called()
         app.notify.assert_called_once()
-        self.assertIn("PermissionError: control root denied", app.notify.call_args.args[0])
-        refresh.assert_called_once_with()
-        reconcile.assert_called_once_with()
+        self.assertIn("manager tick 已停用", app.notify.call_args.args[0])
 
     def test_refresh_tick_updates_manager_panel_when_open(self) -> None:
         app = self._minimal_app()
@@ -1218,106 +804,28 @@ class Stage11StateTests(unittest.TestCase):
         refresh_jobs.assert_called_once_with()
         refresh.assert_called_once_with()
 
-    def test_refresh_widgets_renders_manager_slices_in_jobs_panel(self) -> None:
-        app = self._minimal_app()
+    def test_refresh_widgets_renders_thala_claims_in_jobs_panel(self) -> None:
+        view = jobs_view_from(
+            [
+                claim_status("claim-run", running_jobs=[{"job": "job-1", "attempt": 1}]),
+                claim_status("claim-idle"),
+            ],
+            [["claim-idle", {"final_approval": "ship-1"}]],
+            runtime=runtime_view(open_claims=2),
+        )
+        app = self._minimal_app(jobs_poller=StaticJobsPoller(view))
         widgets = {key: Mock() for key in ("#work-list", "#global-jobs")}
-        status = {
-            "in_flight": [{"slice_id": "slice-run", "state": "running"}],
-            "ready": ["slice-ready"],
-            "held": [{"slice_id": "slice-held"}],
-            "attention": [{"slice_id": "slice-attn"}],
-            "recent_done": [{"slice_id": "slice-done", "gate_status": "passed"}],
-            "degraded": False,
-            "degraded_reason": None,
-        }
-        app.manager_client = SimpleNamespace(read_status=lambda: status)
 
         with patch.object(app, "query_one", side_effect=lambda sel, *a, **k: widgets[sel]):
             app._refresh_widgets()
 
-        # #322：標題改成分層計數（N 件 · …），副標顯示當前行軸。
-        self.assertEqual(widgets["#global-jobs"].border_title, "JOBS · 4 件")
-        self.assertEqual(widgets["#global-jobs"].border_subtitle, "[by project]")
-        # 有 rows 時 app 把分好群的 JobGroup 直接餵給 widget（渲染成 node 是 widget 自己的事）。
-        (groups,), _ = widgets["#global-jobs"].set_groups.call_args
-        self.assertEqual(groups, group_job_rows(slices_from_status(status)))
-        rendered = _flatten_nodes(build_jobs_nodes(groups))
-        self.assertIn("slice-run", rendered)
-        self.assertIn("slice-done", rendered)
-
-    def test_build_jobs_nodes_carries_needs_human_reason_and_next_step(self) -> None:
-        """#264：operator 不看原始 log 就要知道為什麼卡住、下一步敲什麼。"""
-        status = {
-            "attention": [
-                {
-                    "slice_id": "add-cortex-version-flag-build",
-                    "job_state": "exited",
-                    "reason": "candidate-worktree-dirty",
-                    "next_actions": ["retry-build", "abandon"],
-                    "builder_job_id": "add-cortex-version-flag-build-56",
-                }
-            ],
-            "recent_done": [
-                {
-                    "slice_id": "wf-e13fa4daae-subagent-build",
-                    "gate_status": "needs_human",
-                    "workflow_repo": "hamanpaul/paulsha-cortex",
-                }
-            ],
-            "degraded": False,
-        }
-        groups = group_job_rows(slices_from_status(status))
-        rendered = _flatten_nodes(build_jobs_nodes(groups))
-
-        self.assertIn("candidate-worktree-dirty", rendered)
-        self.assertIn(
-            "cortex slice-action add-cortex-version-flag-build retry-build|abandon --actor $USER",
-            rendered,
-        )
-        # 兩種 needs_human 語意在畫面上分得開。
-        self.assertIn("阻塞中", rendered)
-        self.assertIn("待裁決", rendered)
-        # workflow hash 退成次要，主欄位是看得懂的任務名（#302 縮寫後）。
-        self.assertIn("[sub]-build", rendered)
-        self.assertIn("wf-e13fa4daae", rendered)
-        # 上游有給 repo 時，project 要出現在次要欄的最前面。
-        self.assertIn("paulsha-cortex", rendered)
-        # recent_done 群頭改成「最近完成」，缺 reason／action 的明示落在展開後 detail。
-        self.assertIn("最近完成", rendered)
-        self.assertIn("上游未帶 reason／next_actions（manager status 契約缺口）", rendered)
-        # needs_human 群必須排最前面；單列 detail 預設收合，operator 仍先看到工作列。
-        # （group key 會把已知 phase 後綴折回 work 身分，display_name 保留完整
-        # slice_id，上面的 rendered 斷言已經驗過看得懂的名字還在。）
-        self.assertEqual(groups[0].key, "add-cortex-version-flag")
-        nodes = build_jobs_nodes(groups)
-        self.assertEqual(nodes[0].key, "add-cortex-version-flag")
-        self.assertFalse(nodes[0].expand)
-
-    def test_build_jobs_nodes_keeps_needs_human_group_first_when_routine_rows_are_plentiful(
-        self,
-    ) -> None:
-        """回歸現場情況：ready 多到面板單頁裝不下時，等人工的群仍要排最前面、
-        整棵樹裡一個都不會不見——捲動取代了先前的行預算截斷。"""
-        status = {
-            "ready": [f"routine-slice-{index}" for index in range(20)],
-            "attention": [
-                {
-                    "slice_id": "add-cortex-version-flag-build",
-                    "job_state": "exited",
-                    "reason": "candidate-worktree-dirty",
-                    "next_actions": ["retry-build"],
-                }
-            ],
-            "degraded": False,
-        }
-        groups = group_job_rows(slices_from_status(status))
-        nodes = build_jobs_nodes(groups)
-
-        self.assertEqual(len(nodes), len(groups))
-        self.assertEqual(nodes[0].key, "add-cortex-version-flag")
-        self.assertFalse(nodes[0].expand)
-        rendered = _flatten_nodes(nodes)
-        self.assertIn("candidate-worktree-dirty", rendered)
+        self.assertEqual(widgets["#global-jobs"].border_title, "JOBS · 2 open · 1 待回答 · 1 執行中")
+        self.assertEqual(widgets["#global-jobs"].border_subtitle, "thala")
+        (builder,), _ = widgets["#global-jobs"].set_nodes.call_args
+        rendered = _flatten_nodes(builder(100))
+        self.assertIn("claim-run", rendered)
+        self.assertIn("claim-idle", rendered)
+        self.assertIn("待主 agent 回答", rendered)
 
     # --- #264：CJK 顯示寬度與面板可用寬度 ---
 
@@ -1341,457 +849,38 @@ class Stage11StateTests(unittest.TestCase):
         self.assertIn("…", result)
 
     def test_fit_trailer_drops_whole_items_from_the_tail(self) -> None:
-        """硬切字元會把 `paulsha-cortex` 砍成半個名字，比少顯示一項更難讀。"""
-        fitted = _fit_trailer(("paulsha-cortex", "wf-e13fa4daae", "原因未知", "job-99"), 32)
+        """硬切字元會把 `paulsha-sample` 砍成半個名字，比少顯示一項更難讀。"""
+        fitted = _fit_trailer(("paulsha-sample", "wf-e13fa4daae", "原因未知", "job-99"), 32)
 
-        self.assertIn("paulsha-cortex", fitted)
+        self.assertIn("paulsha-sample", fitted)
         self.assertNotIn("job-99", fitted)
         self.assertTrue(fitted.endswith("…"))
         self.assertLessEqual(_display_width(fitted), 32)
 
     def test_fit_trailer_keeps_everything_when_it_fits(self) -> None:
-        fitted = _fit_trailer(("paulsha-cortex", "待裁決"), 40)
+        fitted = _fit_trailer(("repo-name", "待回答"), 40)
 
-        self.assertEqual(fitted, "paulsha-cortex · 待裁決")
-
-    def test_build_jobs_nodes_keeps_main_row_within_the_given_width(self) -> None:
-        """主行超過寬度時次要欄要整項丟棄（見 _fit_trailer），不能指望 Tree 幫忙折成
-        看得懂的樣子——這件事現在由 build_jobs_nodes 的 width 參數負責，不再是面板
-        渲染期折行。細節行（可複製命令）不受此限，見下一個測試。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-e13fa4daae-subagent-build",
-                            "gate_status": "needs_human",
-                            "workflow_repo": "hamanpaul/paulsha-cortex",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        nodes = build_jobs_nodes(groups, width=_JOBS_WIDTH_FALLBACK)
-
-        for node in nodes:
-            main_text = "".join(segment_text for segment_text, _ in node.segments)
-            self.assertLessEqual(_display_width(main_text), _JOBS_WIDTH_FALLBACK, main_text)
-
-    def test_build_jobs_nodes_never_truncates_the_copyable_command(self) -> None:
-        """細節行帶著可貼進終端執行的命令，截斷等於讓這個功能失去意義——
-        即使給一個刻意窄的寬度，detail 也不能被砍；超寬交給 Tree 的橫向捲動。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "attention": [
-                        {
-                            "slice_id": "add-cortex-version-flag-build",
-                            "job_state": "exited",
-                            "reason": "candidate-worktree-dirty",
-                            "next_actions": ["retry-build", "abandon", "retry-verify"],
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        rendered = _flatten_nodes(build_jobs_nodes(groups, width=20))
-
-        self.assertIn(
-            "cortex slice-action add-cortex-version-flag-build "
-            "retry-build|abandon|retry-verify --actor $USER",
-            rendered,
-        )
-        self.assertNotIn("slice-a…", rendered)
+        self.assertEqual(fitted, "repo-name · 待回答")
 
     # --- #292：JOBS trailer 顯示 branch ---
 
-    def test_job_group_branch_prefers_lead_then_first_nonempty(self) -> None:
-        """純 model 層：lead 有 branch 取 lead；lead 空（in_flight／ready／held 的
-        ingest 不帶 branch）時退到第一個有值的 row；全空回空字串。"""
-
-        def row(slice_id: str, section: str, branch: str = "") -> JobRow:
-            return JobRow(
-                slice_id=slice_id, state="running", source_section=section, branch=branch
-            )
-
-        lead_has_branch = JobGroup(
-            key="wf-aaaa",
-            rows=(
-                row("wf-aaaa-subagent-build", "recent_done", branch="feature/1-lead"),
-                row("wf-aaaa-verification", "recent_done", branch="feature/1-later"),
-            ),
-        )
-        lead_empty = JobGroup(
-            key="wf-bbbb",
-            rows=(
-                row("wf-bbbb-subagent-build", "in_flight"),
-                row("wf-bbbb-verification", "recent_done", branch="feature/2-fallback"),
-            ),
-        )
-        all_empty = JobGroup(
-            key="wf-cccc",
-            rows=(
-                row("wf-cccc-subagent-build", "in_flight"),
-                row("wf-cccc-verification", "ready"),
-            ),
-        )
-
-        self.assertEqual(lead_has_branch.branch, "feature/1-lead")
-        self.assertEqual(lead_empty.branch, "feature/2-fallback")
-        self.assertEqual(all_empty.branch, "")
-
-    def test_build_jobs_nodes_shows_branch_in_trailer_for_workflow_job(self) -> None:
-        """今日真實資料形狀：repo 全為 null（cortex#465），branch 是 workflow job
-        唯一的歸屬線索——`feature/<N>-<slug>` 必須直接出現在主行 trailer。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-e13fa4daae-subagent-build",
-                            "gate_status": "passed",
-                            "branch": "feature/294-feat-slice-executor-model",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        nodes = build_jobs_nodes(groups)
-
-        main_text = "".join(segment_text for segment_text, _ in nodes[0].segments)
-        self.assertIn("feat/294-feat-slice-executor-model", main_text)
-
-    def test_build_jobs_nodes_orders_branch_after_project_without_hash(self) -> None:
-        """cortex#465 落地後 project 欄有值的共存驗收：project → branch 順序；
-        wf-hash／job_id 是機器 id，不再出現在主行任何位置（#305）。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-e13fa4daae-subagent-build",
-                            "gate_status": "passed",
-                            "branch": "feature/294-feat-slice-executor-model",
-                            "workflow_repo": "hamanpaul/paulsha-cortex",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        nodes = build_jobs_nodes(groups, width=120)
-
-        main_text = "".join(segment_text for segment_text, _ in nodes[0].segments)
-        self.assertLess(
-            main_text.index("paulsha-cortex"), main_text.index("feat/294-"), main_text
-        )
-        self.assertNotIn("wf-e13fa4daae", main_text)
-
-    def test_build_jobs_nodes_drops_branch_whole_when_width_is_tight(self) -> None:
-        """#369：recent_done 群頭改成 group 版面後，66 欄仍優先保留 project +
-        branch；塞不下的是次要的 completed 計數尾段。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-e13fa4daae-subagent-build",
-                            "gate_status": "passed",
-                            "branch": "feature/294-feat-slice-executor-model",
-                            "workflow_repo": "hamanpaul/paulsha-cortex",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        nodes = build_jobs_nodes(groups, width=66)
-
-        main_text = "".join(segment_text for segment_text, _ in nodes[0].segments)
-        self.assertIn("paulsha-cortex", main_text)
-        self.assertIn("feat/294-feat-slice-executor-model", main_text)
-        self.assertTrue(main_text.endswith("…"), main_text)
-        self.assertLessEqual(_display_width(main_text), 66, main_text)
-
     def test_fit_trailer_ellipsizes_last_item_instead_of_blank(self) -> None:
-        """#369：group 版面把 recent_done 單列的預算還給 trailer，50 欄下整條
-        branch 仍看得見；被退讓的是 trailing summary。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-e13fa4daae-subagent-build",
-                            "gate_status": "passed",
-                            "branch": "feature/294-feat-slice-executor-model",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
+        """#299：只剩一項仍塞不下時用中段省略保住頭尾，不讓 trailer 整個變空白。"""
+        fitted = _fit_trailer(("feature/294-feat-slice-executor-model",), 24)
 
-        nodes = build_jobs_nodes(groups, width=50)
-
-        main_text = "".join(segment_text for segment_text, _ in nodes[0].segments)
-        self.assertIn("feat/294", main_text)
-        self.assertIn("…", main_text)
-        self.assertIn("feat/294-feat-slice-executor-model", main_text)
-        self.assertLessEqual(_display_width(main_text), 50, main_text)
+        self.assertIn("…", fitted)
+        self.assertTrue(fitted.startswith("feature/294"))
+        self.assertLessEqual(_display_width(fitted), 24)
 
     def test_fit_trailer_stays_blank_below_ellipsize_floor(self) -> None:
-        """#369：單列 recent_done 改成群頭後，窄到 28 欄時仍優先保住 branch
-        頭尾資訊，並以中段省略維持可辨識性。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-e13fa4daae-subagent-build",
-                            "gate_status": "passed",
-                            "branch": "feature/294-feat-slice-executor-model",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        nodes = build_jobs_nodes(groups, width=28)
-
-        main_text = "".join(segment_text for segment_text, _ in nodes[0].segments)
-        self.assertIn("feat/", main_text)
-        self.assertIn("…", main_text)
-
-    def test_build_jobs_nodes_abbreviates_verbose_labels(self) -> None:
-        """#302：顯示層去贅詞——workflow-tracked→[wf]-tracked、subagent-build→
-        [sub]-build（單列主欄、多 phase 群狀態列、phase 子行都要縮）；model 層
-        維持原始字串（style key 與資料契約不受影響）。"""
-        status = {
-            "recent_done": [
-                {"slice_id": "wf-aaaa11111-subagent-build", "gate_status": "workflow-tracked"},
-                {"slice_id": "wf-bbbb22222-subagent-build", "gate_status": "workflow-tracked"},
-                {"slice_id": "wf-bbbb22222-code-review", "gate_status": "workflow-tracked"},
-            ],
-            "degraded": False,
-        }
-        groups = group_job_rows(slices_from_status(status))
-        rendered = _flatten_nodes(build_jobs_nodes(groups))
-
-        self.assertIn("最近完成", rendered)
-        self.assertIn("已完成", rendered)
-        self.assertIn("[sub]-build", rendered)
-        self.assertNotIn("workflow-tracked", rendered)
-        self.assertNotIn("subagent-build", rendered)
-        states = {row.state for group in groups for row in group.rows}
-        self.assertEqual(states, {"workflow-tracked"})
-
-    def test_layout_adapts_to_wide_panel_without_ellipsis(self) -> None:
-        """#308：寬面板（120）整列自適應——name 全名、trailer 整條 branch，
-        全程不出現省略號；窄面板的退讓已由上兩個測試釘住。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-e13fa4daae-subagent-build",
-                            "gate_status": "workflow-tracked",
-                            "branch": "feature/294-feat-slice-executor-model",
-                            "workflow_repo": "hamanpaul/paulsha-cortex",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        nodes = build_jobs_nodes(groups, width=120)
-
-        main_text = "".join(segment_text for segment_text, _ in nodes[0].segments)
-        rendered = _flatten_nodes(nodes)
-        self.assertIn("最近完成", main_text)
-        self.assertIn("paulsha-cortex", main_text)
-        self.assertIn("feat/294-feat-slice-executor-model", main_text)
-        self.assertIn("[sub]-build", rendered)
-        self.assertNotIn("…", main_text)
-        self.assertLessEqual(_display_width(main_text), 120, main_text)
-
-    def test_jobs_panel_resize_triggers_rebuild_with_cached_groups(self) -> None:
-        """#308：resize 立即用快取的 groups 重排（不等 status tick）；沒資料時
-        resize 是 no-op。"""
-        from paulshaclaw.cockpit.jobs_panel import JobsPanel
-
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {"slice_id": "wf-e13fa4daae-subagent-build", "gate_status": "passed"}
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-        panel = JobsPanel()
-        panel._last_groups = groups
-        with patch.object(panel, "set_groups") as rebuild:
-            panel.on_resize(None)
-        rebuild.assert_called_once_with(groups, axis="project")
-
-        panel._last_groups = ()
-        with patch.object(panel, "set_groups") as rebuild:
-            panel.on_resize(None)
-        rebuild.assert_not_called()
-
-    def test_rows_align_regardless_of_tree_arrow(self) -> None:
-        """#311 / #369：recent_done 即便單列也改成可收合群頭，與多列群同樣由
-        Tree 箭頭占位；主列 trailer 仍保持白色。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-aaaa11111-subagent-build",
-                            "gate_status": "workflow-tracked",
-                            "branch": "feature/1-single",
-                        },
-                        {
-                            "slice_id": "wf-bbbb22222-subagent-build",
-                            "gate_status": "workflow-tracked",
-                            "branch": "feature/2-multi",
-                        },
-                        {
-                            "slice_id": "wf-bbbb22222-code-review",
-                            "gate_status": "workflow-tracked",
-                            "branch": "feature/2-multi",
-                        },
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        nodes = build_jobs_nodes(groups, width=100)
-
-        single = next(spec for spec in nodes if spec.key == "wf-aaaa11111")
-        multi = next(spec for spec in nodes if spec.key == "wf-bbbb22222")
-        # 單列／多列 recent_done 都是可收合群頭，前綴都由 Tree 箭頭占位。
-        self.assertTrue(single.segments[0][0].startswith("• "), single.segments[0][0])
-        self.assertTrue(multi.segments[0][0].startswith("• "), multi.segments[0][0])
-        # trailer 白色。
-        self.assertEqual(single.segments[2][1], "")  # 白＝終端預設（#317）
-        # #314：群組列 name 段留白、branch 在 trailer 段。
-        self.assertEqual(single.segments[1][0].strip(), "")
-        self.assertEqual(multi.segments[1][0].strip(), "")
-        self.assertIn("feat/2-multi", multi.segments[2][0])
-        self.assertIn("feat/1-single", single.segments[2][0])
-        self.assertEqual(
-            _display_width(single.segments[0][0]) + _display_width(single.segments[1][0]),
-            _display_width(multi.segments[0][0]) + _display_width(multi.segments[1][0]),
-        )
-
-    def test_multi_phase_group_shows_branch_from_recent_done_phase(self) -> None:
-        """混合群組：lead 是不帶 branch 的 in_flight row，branch 要從 recent_done
-        phase 借用（JobGroup.branch 的 fallback 在群組情境生效）並上到主行。"""
-        groups = group_job_rows(
-            slices_from_status(
-                {
-                    "in_flight": [
-                        {
-                            "slice_id": "wf-2fa3d22552-subagent-build",
-                            "state": "running",
-                        }
-                    ],
-                    "recent_done": [
-                        {
-                            "slice_id": "wf-2fa3d22552-verification",
-                            "gate_status": "passed",
-                            "branch": "feature/292-feat-jobs-trailer-branch",
-                        }
-                    ],
-                    "degraded": False,
-                }
-            )
-        )
-
-        self.assertEqual(len(groups), 1)
-        self.assertEqual(groups[0].branch, "feature/292-feat-jobs-trailer-branch")
-
-        nodes = build_jobs_nodes(groups)
-
-        main_text = "".join(segment_text for segment_text, _ in nodes[0].segments)
-        # #305：多 phase 群主欄就是 branch（feat/ 縮寫＋名稱欄 26 欄中段省略），
-        # wf-hash 不再出現。
-        self.assertIn("feat/292", main_text)
-        self.assertNotIn("wf-2fa3d22552", main_text)
-
-    def test_refresh_widgets_reports_full_waiting_count_after_folding_phases(self) -> None:
-        """現場回歸：6 群等人工（其中兩群各含 3~4 個 phase）＋ 大量 routine；
-        捲動取代行預算後，border 仍以 slice 為單位報總量，且整棵樹一個群都不會被丟掉。"""
-        app = self._minimal_app()
-        widgets = {key: Mock() for key in ("#work-list", "#global-jobs")}
-        waiting = []
-        for run, phases in (
-            ("wf-e13fa4daae", ("subagent-build", "code-review", "verification", "adversarial-review")),
-            ("wf-7f4e4a8f1b", ("subagent-build", "code-review", "verification")),
-            ("wf-2fa3d22552", ("subagent-build",)),
-            ("wf-6f0a583d0d", ("subagent-build",)),
-            ("wf-e6ad935ef9", ("adversarial-review",)),
-        ):
-            for phase in phases:
-                waiting.append(
-                    {
-                        "slice_id": f"{run}-{phase}",
-                        "gate_status": "needs_human",
-                        "workflow_repo": "hamanpaul/paulsha-cortex",
-                    }
-                )
-        status = {
-            "ready": [f"routine-slice-{index}" for index in range(20)],
-            "attention": [
-                {
-                    "slice_id": "add-cortex-version-flag-build",
-                    "job_state": "exited",
-                    "reason": "candidate-worktree-dirty",
-                    "next_actions": ["retry-build"],
-                }
-            ],
-            "recent_done": waiting,
-            "degraded": False,
-        }
-        app.manager_client = SimpleNamespace(read_status=lambda: status)
-
-        with patch.object(app, "query_one", side_effect=lambda sel, *a, **k: widgets[sel]):
-            app._refresh_widgets()
-
-        # #322：標題的分層計數只印非零區段（本fixture無在管線／待認領／不可認領）。
-        self.assertEqual(widgets["#global-jobs"].border_title, "JOBS · 21 件")
-        self.assertEqual(widgets["#global-jobs"].border_subtitle, "[by project]")
-
-        (groups,), _ = widgets["#global-jobs"].set_groups.call_args
-        rendered = _flatten_nodes(build_jobs_nodes(groups))
-        for run in ("wf-e13fa4daae", "wf-7f4e4a8f1b", "wf-2fa3d22552", "wf-6f0a583d0d", "wf-e6ad935ef9"):
-            self.assertIn(run, rendered, f"{run} 被丟掉了")
-        self.assertIn("add-cortex-version-flag-build", rendered)
-        self.assertIn("最近完成", rendered)
-        self.assertIn("待裁決", rendered)
+        """預算窄到省略也沒資訊量（< 8 欄）時寧可留白。"""
+        self.assertEqual(_fit_trailer(("feature/294-feat-slice-executor-model",), 5), "")
 
     def test_refresh_widgets_renders_degraded_jobs_panel(self) -> None:
-        app = self._minimal_app()
-        widgets = {key: Mock() for key in ("#work-list", "#global-jobs")}
-        app.manager_client = SimpleNamespace(
-            read_status=lambda: {
-                "degraded": True,
-                "degraded_reason": "manager-offline",
-            }
+        app = self._minimal_app(
+            jobs_poller=StaticJobsPoller(unavailable_view(STATE_UNAVAILABLE, "thala consumer socket 不存在"))
         )
+        widgets = {key: Mock() for key in ("#work-list", "#global-jobs")}
 
         with patch.object(app, "query_one", side_effect=lambda sel, *a, **k: widgets[sel]):
             app._refresh_widgets()
@@ -1799,84 +888,22 @@ class Stage11StateTests(unittest.TestCase):
         self.assertEqual(widgets["#global-jobs"].border_subtitle, "degraded")
         widgets["#global-jobs"].set_message.assert_called_once()
         message_call = widgets["#global-jobs"].set_message.call_args
-        self.assertIn("manager-offline", message_call.args[0])
+        self.assertIn("thala consumer socket 不存在", message_call.args[0])
         # degraded 訊息用琥珀色標出來，跟一般灰色說明區分開。
         style = message_call.args[1] if len(message_call.args) > 1 else message_call.kwargs.get("style")
         self.assertEqual(style, "#FBBF24")
 
-    def test_refresh_widgets_renders_zero_slices_message(self) -> None:
-        """manager 回報空 slice 清單時，JOBS 顯示單一提示列而非空白面板。"""
-        app = self._minimal_app()
+    def test_refresh_widgets_renders_zero_claims_message(self) -> None:
+        """thala 回報沒有 claim 時，JOBS 顯示單一提示列而非空白面板。"""
+        app = self._minimal_app(jobs_poller=StaticJobsPoller(jobs_view_from([], runtime=runtime_view(open_claims=0))))
         widgets = {key: Mock() for key in ("#work-list", "#global-jobs")}
-        app.manager_client = SimpleNamespace(read_status=lambda: {"degraded": False})
 
         with patch.object(app, "query_one", side_effect=lambda sel, *a, **k: widgets[sel]):
             app._refresh_widgets()
 
-        self.assertEqual(widgets["#global-jobs"].border_subtitle, "0 slices")
+        self.assertEqual(widgets["#global-jobs"].border_title, "JOBS · 0 open")
         widgets["#global-jobs"].set_message.assert_called_once()
-        self.assertEqual(widgets["#global-jobs"].set_message.call_args.args[0], "manager slices: 0")
-
-    def test_manager_tick_round_trip_refreshes_open_modal_from_status(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"PSC_CONTROL_ROOT": tmpdir}):
-            refreshed_at = contract.utcnow()
-            app = self._minimal_app()
-            holder = self._install_mutable_screen(app, None)
-            app.push_screen = lambda screen: holder.__setitem__("screen", screen)
-            started: list[dict[str, object]] = []
-
-            class FakeThread:
-                def __init__(self, *, target, daemon):
-                    started.append({"target": target, "daemon": daemon, "started": False})
-
-                def start(self):
-                    started[-1]["started"] = True
-
-            app.thread_factory = FakeThread
-            app.call_from_thread = lambda callback: callback()
-
-            app.action_manager_tick()
-
-            self.assertEqual(len(started), 1)
-            started[0]["target"]()
-
-            request_path = next(constants.requests_dir().glob("*.json"))
-            req_id = request_path.stem
-
-            manager_daemon.run_loop(
-                request_executor=lambda req: {"dispatched": ["slice-a"], "completed": [], "errors": []},
-                status_provider=lambda: {
-                    "ready": [],
-                    "in_flight": [],
-                    "recent_done": [
-                        {"slice_id": "slice-a", "gate_status": "passed", "at": refreshed_at}
-                    ],
-                },
-                periodic_tick_runner=lambda: {"dispatch_skipped": False},
-                poll_interval=0.0,
-                tick_interval=300.0,
-                now_fn=lambda: refreshed_at,
-                monotonic_fn=lambda: 0.0,
-                sleep_fn=lambda _: None,
-                # cortex v0.1.3 起，status 帶了 daemon pid 但該 pid 不存活時一律判
-                # degraded="dead"（舊版會退回看 updated_at 的新鮮度而誤判為健康）。
-                # 本測試要驗的是「tick 後 modal 會吃到刷新的 status」，故改用活著的
-                # pid，讓 liveness 檢查通過，斷言focus 留在 refresh 行為本身。
-                pid=os.getpid(),
-                max_rounds=1,
-            )
-
-            app.action_manager_panel()
-
-            done = contract.read_json(constants.done_dir() / f"{req_id}.json")
-            status = contract.read_json(constants.status_path())
-
-            self.assertEqual(done["status"], "ok")
-            self.assertEqual(status["recent_done"][0]["slice_id"], "slice-a")
-            self.assertIsInstance(app.screen, ManagerModal)
-            self.assertIn("slice-a (passed)", app.screen.status_text)
-            self.assertIn(f"last_tick_at={refreshed_at}", app.screen.status_text)
-
+        self.assertEqual(widgets["#global-jobs"].set_message.call_args.args[0], "thala：沒有 claim")
 
 class Stage11ArtifactTests(unittest.TestCase):
     def test_artifact_adapter_returns_empty_when_no_pane_hint_exists(self) -> None:
@@ -2182,7 +1209,7 @@ class Stage11AppTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manager_modal_blocks_background_bindings(self) -> None:
         actions = FakeLayoutActionService()
-        submit_calls: list[tuple[str, dict[str, object], str]] = []
+        poller = StaticJobsPoller(jobs_view_from([claim_status("claim-a")]))
         app = CockpitApp.from_snapshot(
             panes=(
                 pane_record("%0", title="cockpit", command="python", width=120, height=40),
@@ -2192,20 +1219,8 @@ class Stage11AppTests(unittest.IsolatedAsyncioTestCase):
             cockpit_session_name="main",
             jobs_by_pane={},
             actions=actions,
+            jobs_poller=poller,
         )
-        app.manager_client = SimpleNamespace(
-            read_status=lambda: {
-                "updated_at": "2026-07-03T12:00:00+00:00",
-                "daemon": {"pid": 1234, "last_tick_at": "2026-07-03T11:59:00+00:00", "idle": False},
-                "ready": ["slice-a"],
-                "in_flight": [],
-                "recent_done": [],
-                "degraded": False,
-                "degraded_reason": None,
-            },
-            submit_request=lambda req_type, args, requested_by: submit_calls.append((req_type, args, requested_by)) or "req-1",
-        )
-
         with patch.object(app, "exit") as exit_mock:
             async with app.run_test() as pilot:
                 await pilot.press("m")
@@ -2219,7 +1234,6 @@ class Stage11AppTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(actions.focused, [])
         self.assertEqual(actions.swaps, [])
-        self.assertEqual(submit_calls, [])
         exit_mock.assert_not_called()
 
     async def test_help_modal_dismiss_triggers_light_refresh(self) -> None:

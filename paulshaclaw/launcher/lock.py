@@ -41,6 +41,7 @@ DEFAULT_TAKEOVER_TIMEOUT_SECONDS = 30.0
 _POLL_INTERVAL_SECONDS = 0.2
 
 # 治理／記憶平面的字樣白名單防線：任何 stop 目標命中即屬越界，fail-closed。
+# Thala M6 後舊治理平面的 units 仍可能留在主機上直到 C9 汰換完成，防線照留。
 _FORBIDDEN_UNIT_MARKERS = ("manager", "monitor")
 _FORBIDDEN_UNIT_PREFIXES = ("cortex-", "hippo-")
 
@@ -62,8 +63,8 @@ class LockHeldError(RuntimeError):
 def operator_instance() -> str:
     """操作面 instance 名（unit 前綴）。
 
-    刻意獨立於 PSC_INSTANCE（start.sh 內該變數語意是 cortex instance、預設
-    cortex）——誤用會把治理面 units 納入 stop 清單。
+    刻意獨立於 PSC_INSTANCE（Thala M6 前 start.sh 用它當舊治理平面 instance
+    名）——誤用會把治理面 units 納入 stop 清單。
     """
     return os.environ.get("PSC_OPERATOR_INSTANCE", "").strip() or "paulshaclaw"
 

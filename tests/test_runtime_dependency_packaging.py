@@ -15,6 +15,8 @@ def test_operator_shell_declares_direct_runtime_dependencies() -> None:
     assert "PyYAML>=6.0" in dependencies
     assert "textual==0.61.1" in dependencies
     assert not any(dependency.lower().startswith("watchdog") for dependency in dependencies)
+    # Thala M6（WP-C9）：不再 pin 舊治理平面套件。
+    assert not any("paulsha-" + "cortex" in dependency for dependency in dependencies)
 
 
 def test_ci_smokes_editable_install_runtime_closure_without_stage_requirements() -> None:
@@ -32,10 +34,11 @@ def test_ci_smokes_editable_install_runtime_closure_without_stage_requirements()
     )
     for module_name in (
         "paulshaclaw",
-        "paulsha_cortex",
         "paulsha_hippo",
         "paulshaclaw.cost.config",
         "paulshaclaw.cockpit",
         "textual",
     ):
         assert f"import {module_name}" in workflow
+    assert "import " + "paulsha" + "_cortex" not in workflow
+    assert 'find_spec("paulsha" + "_cortex") is None' in workflow

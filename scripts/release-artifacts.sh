@@ -95,13 +95,18 @@ if [[ "$do_install" == "1" ]]; then
   (
     cd "$smoke_dir"
     "$clean_root/venv/bin/python" -c "
+import importlib.util
 import paulshaclaw
-import paulsha_cortex, paulsha_hippo, paulsha_hippo.lib.lifecycle
+import paulsha_hippo, paulsha_hippo.lib.lifecycle
 import paulshaclaw.cost.config, paulshaclaw.cockpit, textual
+import paulshaclaw.cockpit.app, paulshaclaw.bot.listener, paulshaclaw.core.daemon
+import paulshaclaw.launcher.supervisor, paulshaclaw.thala.monitor
 from pathlib import Path
 import paulshaclaw.cockpit as c
 assert (Path(c.__file__).parent / 'cockpit.tcss').exists(), 'cockpit.tcss 未隨安裝'
-print('import closure + tcss OK')
+# Thala M6（WP-C9／X4）：wheel 的依賴閉包不得帶入舊治理平面套件。
+assert importlib.util.find_spec('paulsha' + '_cortex') is None, '依賴閉包仍含舊治理平面套件'
+print('import closure + tcss OK（無舊治理平面套件）')
 "
     # psc 是 dispatcher：無法辨識的子命令印 usage 到 stderr 並回 2，沒有
     # --help。smoke test 驗的是 console script 裝得起來、能載入模組並印出

@@ -133,7 +133,7 @@
     - `systemctl --user status paulshaclaw-telegram.service`
     - `~/.agents/log/telegram.log` 或 `journalctl --user -u paulshaclaw-telegram.service` 中沒有 token/config 錯誤
     - `PSC_STAGE1_CONFIG` 指向的 `~/.agents/state/config/paulshaclaw.state.json` 可讀
-    - `/dispatch sample-task` 若尚未接上真實 coordinator，會 fail closed 並回傳 `coordinator backend 未設定`
+    - `/dispatch sample-task` 回覆開頭為 `/dispatch <task_id> 已停用（Thala M6）`：派工入口已停用，這是正常結果，不是故障
     - `/status` 仍可回應
 10. 若仍失敗，升級為人工介入並附上 `stage5.error.v1` 紀錄。
 

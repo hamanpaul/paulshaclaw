@@ -16,6 +16,7 @@ except Exception:
 
 from paulshaclaw.cockpit.app import CockpitApp
 from paulshaclaw.cockpit.models import PaneRecord
+from thala_fake_monitor import StaticJobsPoller, claim_status, jobs_view_from, runtime_view
 
 
 def pane_record(
@@ -81,6 +82,7 @@ DEFAULT_PANES = (
 
 
 def make_app(actions=None, panes=DEFAULT_PANES, **extra):
+    extra.setdefault("jobs_poller", StaticJobsPoller())
     return CockpitApp.from_snapshot(
         panes=panes,
         cockpit_pane_id="%0",
@@ -252,10 +254,6 @@ class EventChainAndInvariantTests(unittest.IsolatedAsyncioTestCase):
         from textual.widgets import ListView as TextualListView
 
         app = make_app()
-        app.manager_client = SimpleNamespace(
-            read_status=lambda: {},
-            submit_request=lambda *a, **k: None,
-        )
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
 
@@ -350,14 +348,16 @@ class RestoreBeforeSwapTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class JobsToggleTests(unittest.IsolatedAsyncioTestCase):
-    def _status(self):
-        return {"in_flight": [{"slice_id": "s1", "state": "running"}]}
+    def _poller(self):
+        return StaticJobsPoller(
+            jobs_view_from(
+                [claim_status("claim-1", running_jobs=[{"job": "job-1", "attempt": 1}])],
+                runtime=runtime_view(open_claims=1),
+            )
+        )
 
     async def test_toggle_collapse_and_expand(self):
-        app = make_app()
-        app.manager_client = SimpleNamespace(
-            read_status=self._status, submit_request=lambda *a, **k: None
-        )
+        app = make_app(jobs_poller=self._poller())
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             jobs = app.query_one("#global-jobs")
@@ -366,16 +366,13 @@ class JobsToggleTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertLessEqual(jobs.region.height, 3)
             self.assertIn("▸", str(jobs.border_title))
-            self.assertIn("1 slices", str(jobs.border_title))
+            self.assertIn("1 open", str(jobs.border_title))
             await pilot.press("j")
             await pilot.pause()
             self.assertEqual(jobs.region.height, expanded)
 
     async def test_toggle_blocked_while_modal_open(self):
-        app = make_app()
-        app.manager_client = SimpleNamespace(
-            read_status=self._status, submit_request=lambda *a, **k: None
-        )
+        app = make_app(jobs_poller=self._poller())
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
             await pilot.press("question_mark")

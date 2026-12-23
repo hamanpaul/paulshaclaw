@@ -12,19 +12,16 @@ description = "paulshaclaw agent workflow system"
 dependencies = [
     "PyYAML>=6.0",
     "textual==0.61.1",
-    # 兩個平面的 lifecycle 詞彙表必須逐字相等（由 tests/test_cortex_alignment.py
-    # 守），故 pin 必須成對移動——升其中一個而不升另一個會讓對齊測試 FAIL。
     # 尚未發版：詞彙聯集在 hippo main 但未收進 tag，下次 hippo 發版時改指向該 tag
     # 的 SHA（v0.1.1 + hamanpaul/paulsha-hippo#126）
     "paulsha-hippo @ git+https://github.com/hamanpaul/paulsha-hippo@96513bcf298f22dfb94ff5e85c3836dd781486b0",
-    # v0.1.10+78＝origin/main 2026-09-10（#347：v0.1.10 tag 本身仍讀不了含
-    # next_step_hint 的 coordinator 狀態檔；tag 僅人讀標記，pin 為不可變 SHA）
-    "paulsha-cortex @ git+https://github.com/hamanpaul/paulsha-cortex@739cde17b5b891bcdd575cb98ea07280f428ebaf",
+    # Thala M6（WP-C9）：編排狀態只經 Thala monitor 的唯讀 consumer socket 查詢
+    # （paulshaclaw.thala），不依賴任何編排平面的 Python 套件。
 ]
 
 [project.scripts]
 psc = "paulshaclaw.cli:main"
-# #288：正式啟動路徑（release artifact 自足）；與 psc（cortex dispatcher）語意分離。
+# #288：正式啟動路徑（release artifact 自足）；與 psc（相容 dispatcher）語意分離。
 paulshaclaw = "paulshaclaw.launcher.cli:main"
 
 [tool.setuptools.packages.find]

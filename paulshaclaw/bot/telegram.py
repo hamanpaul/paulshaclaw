@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
+
 from paulshaclaw.core.daemon import PaulShiaBroDaemon
 
 
 def _format_message(result: dict[str, object]) -> str:
-    if result.get("kind") in {"help", "manager"}:
+    if result.get("kind") in {"help", "manager", "disabled"}:
         return str(result["text"])
     if result.get("kind") == "tmate":
         state = str(result.get("state", "unknown"))
@@ -55,7 +57,12 @@ def _format_message(result: dict[str, object]) -> str:
             str(result.get("panes", "(unavailable)")),
         ]
         return "\n".join(lines)
-    return f"已派工 {result['job_id']} -> {result['scope']}"
+    # M6：派工入口已停用，不再有「已派工」回覆；其餘結果原樣呈現文字。
+    for key in ("text", "stdout", "message"):
+        value = result.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return json.dumps(result, ensure_ascii=False, sort_keys=True)
 
 
 class TelegramCommandRouter:

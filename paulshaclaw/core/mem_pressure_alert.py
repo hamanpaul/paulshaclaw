@@ -3,11 +3,11 @@
 長時間 agent session 搭配 headless 瀏覽器自動化時，曾把 20 GB 主機的
 `MemAvailable` 吃到約 1 GB；Claude Code 在記憶體不足時會回收背景 shell，
 正在等待的背景工作因此被停掉。cockpit `sysmon` 只顯示 Mem meter，人不在
-TUI 前面時看不到；cortex 的容量治理（#113 轉移）目前也沒有記憶體數據。
+TUI 前面時看不到；編排平面的容量治理（#113 轉移）目前也沒有記憶體數據。
 
 本模組比照 `bro_queue_alert`（#275）：掛在 bot listener 既有的 polling 迴圈上，
 每輪讀一次 `/proc/meminfo`，跌破門檻就推一則 Telegram 告警。**只做量測與通知**，
-不砍程序、不擋 spawn、不控速——容量治理依 #113 仍屬 paulsha-cortex。
+不砍程序、不擋 spawn、不控速——容量治理依 #113 屬編排平面（Thala M6 起為 Thala），不在本 repo。
 
 設計取捨：
 - **遲滯式門檻**：低於 `low_mb`（預設 3072）告警一次；回到 `recover_mb`

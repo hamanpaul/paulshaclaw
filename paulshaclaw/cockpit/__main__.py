@@ -16,7 +16,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--coordinator-jobs-dir",
         type=Path,
         default=None,
-        help="deprecated: no longer drives JOBS; cockpit reads manager status instead",
+        help="deprecated: no longer drives JOBS; JOBS reads the thala monitor consumer socket (PSC_THALA_CONSUMER_SOCKET)",
     )
     parser.add_argument("--once", action="store_true", help="initialize and exit without entering the UI")
     return parser

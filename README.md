@@ -2,13 +2,13 @@
 
 # paulshaclaw
 
-> **一句話**：`paulshaclaw` 現在是個人 agent 作業系統的 **operator shell**——保留 shell / integration / operator-facing surface；**記憶平面**已遷至 [paulsha-hippo](https://github.com/hamanpaul/paulsha-hippo)，**manager / persona / control / deck / monitor 治理平面**已遷至 [paulsha-cortex](https://github.com/hamanpaul/paulsha-cortex)。（對外品牌 PaulShiaBro，吉祥物破蝦哥 🦞。）
+> **一句話**：`paulshaclaw` 現在是個人 agent 作業系統的 **operator shell**——保留 shell / integration / operator-facing surface；**記憶平面**已遷至 [paulsha-hippo](https://github.com/hamanpaul/paulsha-hippo)，**編排**由 [paulsha-thala](https://github.com/hamanpaul/paulsha-thala) 負責（Thala M6 起取代已退役的 paulsha-cortex 治理平面），paulshaclaw 只經 Thala monitor 的**唯讀 consumer socket** 查詢狀態。（對外品牌 PaulShiaBro，吉祥物破蝦哥 🦞。）
 
-![paulshaclaw brag demo：operator shell 接住 hippo 與 cortex 兩個外部平面](./docs/media/brag.gif)
+![paulshaclaw brag demo：operator shell 接住外部平面（Thala M6 前錄製）](./docs/media/brag.gif)
 
 *24 秒 demo。有聲高畫質版：[▶️ brag.mp4](./docs/media/brag.mp4)。*
 
-這份 README 聚焦 **repo 定位**：哪些能力仍留在 `paulshaclaw`、哪些已拆到 `paulsha-hippo` / `paulsha-cortex`，以及 operator shell 如何把三者接成可操作的日常工作面。細節規格與研究文件見 [`docs/`](./docs/) 與 [`openspec/`](./openspec/)。
+這份 README 聚焦 **repo 定位**：哪些能力仍留在 `paulshaclaw`、哪些已拆到 `paulsha-hippo` / `paulsha-thala`，以及 operator shell 如何把三者接成可操作的日常工作面。細節規格與研究文件見 [`docs/`](./docs/) 與 [`openspec/`](./openspec/)。
 
 ---
 
@@ -35,22 +35,19 @@ flowchart TB
         MEM[experience notes\nwakeup / atomize / dream]
     end
 
-    subgraph cortex[paulsha-cortex / governance plane]
-        CTRL[control]
-        MGR[coordinator / manager]
-        DECK[deck]
-        PERSONA[persona]
-        MON[monitor]
+    subgraph thala[paulsha-thala / orchestration]
+        CORE_T[claims / jobs / decision queue]
+        MONC[monitor consumer socket（唯讀，協定 3）]
     end
 
     vendors -->|transcripts| MEM
     MEM -->|wake-up brief| vendors
     shell -->|operator UX / integration| vendors
-    shell -->|control client / CLI shim| cortex
+    shell -->|唯讀 monitor 查詢| MONC
     shell -->|memory-facing integration| hippo
 ```
 
-一句話關係：**`paulshaclaw` 是你每天碰到的 operator shell；`paulsha-hippo` 管記憶；`paulsha-cortex` 管治理與常駐服務。**
+一句話關係：**`paulshaclaw` 是你每天碰到的 operator shell；`paulsha-hippo` 管記憶；`paulsha-thala` 管編排，paulshaclaw 只讀它的 monitor。**
 
 ---
 
@@ -59,14 +56,15 @@ flowchart TB
 | 平面 | 現在的 repo | 角色 |
 |---|---|---|
 | 記憶平面 | [paulsha-hippo](https://github.com/hamanpaul/paulsha-hippo) | transcript importer、atomizer、MOC、wake-up、dream、memory policy / ledger |
-| 治理平面 | [paulsha-cortex](https://github.com/hamanpaul/paulsha-cortex) | `control`、`coordinator`、`deck`、`persona`、`monitor`、systemd / daemon lifecycle |
+| 編排 | [paulsha-thala](https://github.com/hamanpaul/paulsha-thala) | claim／job 編排、decision queue、monitor；paulshaclaw 只連唯讀 consumer 入口 |
 | Operator shell | **本 repo `paulshaclaw`** | `core`、`bot`、`cockpit`、`cost`、`deploy`、`security`、shell 腳本、CLI shim、operator-facing integration |
 
 ### 已遷移，但本 repo 仍保留的接點
 
 - **記憶平面**：本 repo 透過相依 pin 與 shell/integration 邊界對接 `paulsha-hippo`；`psc memory` 只保留 tombstone 指引。
-- **治理平面**：本 repo 只允許碰 `paulsha_cortex.control.client` 與 `paulsha_cortex.cli`；`psc coordinator|deck|monitor` 會 lazy-import / shim 到 cortex CLI。
-- **服務啟動**：[`scripts/start.sh`](./scripts/start.sh) 不再自帶 repo 內 manager 實作，改成委派 `python -m paulsha_cortex.cli install service`；若使用者環境沒有可用的 `systemctl --user`，才退回本地 fallback 啟動 cortex service entrypoints。
+- **編排（Thala M6）**：本 repo 不 import 任何編排套件；[`paulshaclaw/thala/`](./paulshaclaw/thala/) 以 monitor 協定 3 連 Thala 的唯讀 consumer socket（cockpit JOBS、Telegram `/manager status`）。`psc coordinator|deck|monitor` 只印退役訊息。
+- **寫入入口已停用**：`/dispatch <task_id>`、`/manager tick` 與 cockpit `t` 只回停用訊息，不產生任何請求；送件與決策由主 agent 直接操作 Thala。
+- **服務啟動**：[`scripts/start.sh`](./scripts/start.sh) 與 `paulshaclaw` 指令不安裝、不偵測、不啟動任何編排平面服務。
 
 ---
 
@@ -89,10 +87,10 @@ flowchart TB
 
 ## 架構原則
 
-- **hub-and-spoke**：單一治理平面（cortex）持有任務權威；operator shell 提供使用者介面與整合入口。
+- **hub-and-spoke**：Thala 持有編排權威；operator shell 只經唯讀 consumer 入口查詢（查詢是 authority，事件只是提示），提供使用者介面與整合入口。
 - **artifact-first / event-first**：prompt 文字不是最終真相；canonical state 落在 artifacts、event log、`~/.agents/` 契約檔案。
 - **fail-close**：handoff、scope、import surface、記憶 ingestion 任一失真就關閉，不靠隱含慣例放行。
-- **最小 import 面**：本 repo runtime 只保留 shell 需要的 `paulsha_cortex.control.client` / `paulsha_cortex.cli` 接點，避免治理平面重新滲回主 repo。
+- **最小 import 面**：本 repo runtime 不 import 任何編排平面套件（[`scripts/check_import_surface.py`](./scripts/check_import_surface.py) 守門），與 Thala 只透過版本化的 monitor 協定互動。
 
 ---
 
@@ -102,7 +100,7 @@ flowchart TB
 
 - `paulshaclaw`：operator shell repo
 - `paulsha-hippo`：記憶平面 repo
-- `paulsha-cortex`：治理平面 repo
+- `paulsha-thala`：編排 repo（Thala M6 起取代已退役的 `paulsha-cortex` 治理平面）
 - `PaulShiaBro`：daemon / bot 對外品牌
 - `psc`：CLI / env 短名
 - `PoHsiaBro`：字型 / glyph 家族
@@ -110,7 +108,7 @@ flowchart TB
 **path split（三軸分層）**
 
 - `paulshaclaw/`：本 repo code 與範本
-- `~/.agents/`：私有 runtime 狀態；其中 `~/.agents/control`、`~/.agents/specs` 由 **paulsha-cortex** 消費，`~/.agents/memory` 由 **paulsha-hippo** 消費
+- `~/.agents/`：私有 runtime 狀態；`~/.agents/memory` 由 **paulsha-hippo** 消費；`~/.agents/control`、`~/.agents/specs` 是 M6 前舊治理平面的路徑，paulshaclaw 已不再讀寫
 - `~/.config/paulshaclaw/`：secret 與機器本地 config
 
 **分階段生命週期（歷史脈絡）**
@@ -118,14 +116,14 @@ flowchart TB
 - Stage 1：`PaulShiaBro` daemon / bot / shell surfaces
 - Stage 2：記憶基座已遷至 `paulsha-hippo`
 - Stage 3：slash-command artifacts / gates
-- Stage 4：persona / manager / control / deck / monitor 治理平面已遷至 `paulsha-cortex`
+- Stage 4：persona / manager / control / deck / monitor 治理平面曾遷至 `paulsha-cortex`；Thala M6 起編排改由 `paulsha-thala` 負責
 - Stage 5+：可觀測性、安全、部署加固
 
 ---
 
 ## Install
 
-`paulshaclaw` 是 operator shell，記憶平面（`paulsha-hippo`）與治理平面（`paulsha-cortex`）是**外部依賴**。兩者皆已 public，`pip`/`pipx` 免認證即可安裝；版本由 `pyproject.toml` 的 git+SHA pin 鎖定。
+`paulshaclaw` 是 operator shell，記憶平面（`paulsha-hippo`）是**外部 Python 依賴**（public，`pip`/`pipx` 免認證即可安裝；版本由 `pyproject.toml` 的 git+SHA pin 鎖定）。編排（Thala）不是 Python 依賴：paulshaclaw 只經 Thala 的唯讀 consumer socket 連線（見 §E）。
 
 安裝分成兩種情境，請依身分選：
 
@@ -133,7 +131,7 @@ flowchart TB
 - **Developer 開發安裝**：clone repo 後 editable install，含可跑測試的完整 runtime（見 §B）。
 
 完整 release 契約（版本來源一致性、前置 gate、失敗重跑、撤回規則、distribution strategy 裁決）見 [`docs/release-contract.md`](./docs/release-contract.md)。
-安裝後的 entrypoint／import origin／唯讀 control API 查核以該文件 §6.1 為準；
+安裝後的 entrypoint／import origin／Thala 唯讀查詢查核以該文件 §6.1 為準；
 [薄操作層驗收紀錄](./docs/research/2026-10-15-thin-shell-acceptance.md) 區分已安裝版本、候選程式與實測限制。
 
 ### A. 從 release artifact 安裝（end-user 生產安裝）
@@ -142,7 +140,7 @@ flowchart TB
 從對應 `vX.Y.Z` Release 下載 wheel（含 SHA-256 checksums 驗證），在專用 venv 安裝。
 
 **系統前置（#325）**：`python3`、`python3-venv`、**`git`**。`git` 不可省——wheel 的
-`paulsha-hippo`／`paulsha-cortex` 依賴是 `git+https://…@<SHA>` direct reference，pip 解析時必須
+`paulsha-hippo` 依賴是 `git+https://…@<SHA>` direct reference，pip 解析時必須
 呼叫系統 `git` clone；沒有 git 的機器 `pip install` 會在 step 4 以 `ERROR: Cannot find command 'git'`
 exit 1，wheel 從未裝上、`paulshaclaw` 指令不存在。
 
@@ -161,7 +159,7 @@ python3 -m venv ~/.venv-paulshaclaw
 # 3. 驗證 checksum
 sha256sum -c checksums-sha256.txt --ignore-missing
 
-# 4. 從 wheel 安裝（會依 pyproject 的 git+SHA pin 自動拉 hippo/cortex）
+# 4. 從 wheel 安裝（會依 pyproject 的 git+SHA pin 自動拉 hippo）
 ~/.venv-paulshaclaw/bin/python -m pip install paulshaclaw-X.Y.Z-py3-none-any.whl
 
 # 5. 確認（不要直接打 psc：無參數的 psc 會啟動 operator shell，見下段）
@@ -172,13 +170,14 @@ sha256sum -c checksums-sha256.txt --ignore-missing
 step 4 的 `pip install` **非零就停**，不要往下走：先 `ls ~/.venv-paulshaclaw/bin/paulshaclaw`
 確認指令是否裝上；stderr 出現 `Cannot find command 'git'` 就是缺 `git`，裝好後重跑 step 4 即可。
 
-> **為何不是 PyPI**：`paulsha-hippo` / `paulsha-cortex` 是 `git+<url>@<SHA>` direct reference，PyPI 上傳政策不接受 direct URL 參照，故第一階段僅以 GitHub Release 分發。詳見 release-contract §5 的實測依據。
+> **為何不是 PyPI**：`paulsha-hippo` 是 `git+<url>@<SHA>` direct reference，PyPI 上傳政策不接受 direct URL 參照，故第一階段僅以 GitHub Release 分發。詳見 release-contract §5 的實測依據。
 
 **建議改用 pipx**（指令直接進 PATH，不必進 venv；系統前置同上，**一樣需要 `git`**）：
 
 ```bash
 sudo apt install pipx git && pipx ensurepath        # pipx 本身；ensurepath 後開新 shell 才看得到 ~/.local/bin
 pipx install paulshaclaw-X.Y.Z-py3-none-any.whl   # 之後任何目錄直接打 paulshaclaw / psc
+# 從 Thala M6 前的版本升級（手動 venv 亦同）：先做 §D，更新不會停用舊的 cortex units，也不會移除 paulsha-cortex
 # 更新時先下載並驗證新 release wheel，再明確替換：
 pipx install --force paulshaclaw-X.Y.Z-py3-none-any.whl
 ```
@@ -210,9 +209,9 @@ pipx 會自建隔離 venv 並把 `paulshaclaw`／`psc` 露出到 `~/.local/bin`�
 | `scripts/start.sh` | 開發驗證 | repo checkout | 跟著工作樹，隨時可變 |
 | `paulshaclaw` | 正式啟動 | 已安裝的 release artifact | 只 pin 該 release 的版本 |
 
-- **二擇一、後起的為主**：兩者共用同一把 start lock，新啟動的那套會先停掉既有的（process 持有者送 SIGTERM、systemd 持有者走 `systemctl --user stop`），**停不掉即 fail-closed** 明確報告、絕不兩套並存。接管邊界僅及操作面自身行程與 units，不波及 cortex / hippo 常駐服務。
-- 與 `psc` 的區隔：`psc <子命令>` 是轉發 coordinator/deck/monitor 給 cortex 的 **dispatcher**，`paulshaclaw` 是 operator shell 的**啟動入口**。唯一交集是 **`psc` 不帶參數＝`paulshaclaw up`**（#357，短名直接啟動）；`down`／`status`／`--no-cockpit` 仍只有 `paulshaclaw` 有。
-- **僅 `paulshaclaw` 指令（release 路徑）**：cortex fallback 起不來時（#346）cockpit 仍會照常啟動，並在 stderr 印出 degraded 警告與對應 log 路徑，不再 fail-closed 擋下整個啟動；`scripts/start.sh`（開發路徑）未變，fallback 起不來仍會 fail-closed 直接退出。
+- **二擇一、後起的為主**：兩者共用同一把 start lock，新啟動的那套會先停掉既有的（process 持有者送 SIGTERM、systemd 持有者走 `systemctl --user stop`），**停不掉即 fail-closed** 明確報告、絕不兩套並存。接管邊界僅及操作面自身行程與 units，不波及 hippo 或其他平面的常駐服務。
+- 與 `psc` 的區隔：`psc <子命令>` 是相容用的 **dispatcher**（coordinator/deck/monitor 已於 Thala M6 退役，只印指引），`paulshaclaw` 是 operator shell 的**啟動入口**。唯一交集是 **`psc` 不帶參數＝`paulshaclaw up`**（#357，短名直接啟動）；`down`／`status`／`--no-cockpit` 仍只有 `paulshaclaw` 有。
+- **子服務起不來時**：Telegram 只設定一半，或 listener 沒有在期限內就緒（預設 40 秒），`paulshaclaw` 印出原因後以 exit 1 結束，不啟動 cockpit。dream 與 cost 提早退出不影響啟動，也不會印警告，只能從 `~/.agents/log/` 裡各自的 log 看到。Thala 不可用時 cockpit JOBS 顯示 degraded，不影響啟動。
 - **Cockpit Work Panes**：前景 Claude、Codex、Copilot、pi 與 agy 會顯示統一的 `[agent] 任務標題`；沒有可用標題時顯示 `[agent] 工作目錄`。shell／Node wrapper 透過同一 tty 的前景 process group 辨識，背景 agent 不會把一般 pane 誤標。每次 refresh 與 minicom 共用一次有 timeout 的行程掃描；查詢失敗時保留既有摘要與直接回報的 agent 名稱，不讀取 pane 內容或私人任務紀錄。
 
 ### B. 開發安裝（clone + editable install）
@@ -229,12 +228,11 @@ python3 -m venv .venv
 .venv/bin/python -m pytest tests/ -q  # 確認同一 operator runtime 綠
 ./scripts/preflight-tests.sh  # preflight 同樣使用 repo operator runtime
 
-# 3. 要跑常駐服務（記憶 + 治理），用 pipx 持久安裝兩個平面 CLI（勿用暫存 venv）
+# 3. 要跑記憶常駐服務，用 pipx 持久安裝 hippo CLI（勿用暫存 venv）
 pipx install "git+https://github.com/hamanpaul/paulsha-hippo"
-pipx install "git+https://github.com/hamanpaul/paulsha-cortex"
 ```
 
-Ubuntu 24.04 / Debian 的系統 Python 受 PEP 668 管理，請勿用 `pip install --user -e .` 繞過；上面的 repo `.venv` 流程可直接重跑以刷新 pin。pipx 的 plane CLI 位於各自的隔離 venv，只有當 `cortex` shebang 指向的 Python 同時可 import `paulsha_cortex` 與 `textual` 時，`scripts/start.sh` 才會把它當成 operator runtime；一般情況仍以 repo `.venv` 為準。
+Ubuntu 24.04 / Debian 的系統 Python 受 PEP 668 管理，請勿用 `pip install --user -e .` 繞過；上面的 repo `.venv` 流程可直接重跑以刷新 pin。`scripts/start.sh` 依序採用 `PSC_PYTHON`、repo `.venv`、`python3` 中第一個可 import `paulshaclaw` 與 `textual` 的 Python 作為 operator runtime。
 
 ### C. 部署常駐服務
 
@@ -242,27 +240,69 @@ Ubuntu 24.04 / Debian 的系統 Python 受 PEP 668 管理，請勿用 `pip insta
 # 記憶平面：dream 蒸餾常駐 + agent host hooks（systemd 偵測 + fallback）
 hippo init && hippo install hooks && hippo install service
 
-# 治理平面：manager + monitor 一次帶（systemd --user）
-cortex install service --instance cortex --repo-root "$PWD"
-systemctl --user enable --now cortex-manager.timer cortex-monitor.service
 
 hippo doctor          # 記憶側健檢
 ```
 
-- **monitor 需要 project 設定**：`~/.agents/config/paulsha/project-cortex.yaml`（`workspaces: name/path`）；缺了 monitor 會以「無 project 設定」失敗。舊 `~/.config/paulshaclaw/paulshaclaw.yaml` 會被 legacy 讀取順序自動接上（帶 deprecation 警告）。可選再併 `project-hippo.yaml`（hippo 產生的 git/path registry）取 union。
-- **服務啟動總管**：[`scripts/start.sh`](./scripts/start.sh) 委派 `cortex install service` / `enable --now`，systemd 不可用時退回前景 fallback。
+- 編排服務由 Thala 自己的部署流程管理（paulsha-thala 的 runbook）；paulshaclaw 不安裝、不啟動它。
 
-### D. 既有機器：移植/更新到 operator shell 形態（cutover）
+### D. 既有機器：停用舊治理平面（Thala M6）
 
-主 repo 已刪除 `persona/coordinator/control/deck/monitor` 五包，舊機器不能只 `git pull`——要把舊的 manager/monitor **cutover 到 cortex 服務**。一鍵腳本（冪等、systemd-aware、含 hippo）：
+M6 前的 `scripts/start.sh` 與 `scripts/cutover-to-planes.sh` 會安裝並啟用 `paulsha-cortex` 的 systemd user
+units。新版不再管理這些 units，也**不會替你停用**：放著不管，舊 manager 可能繼續在背景派工，或因套件已不在
+而反覆啟動失敗。裝過舊版的機器請依序執行：
 
-```bash
-scripts/cutover-to-planes.sh            # 預設對本 repo；或傳 <repo 路徑>
-```
+1. 停用舊 units（當時設過 `PSC_INSTANCE` 的話，把 `cortex` 換成該值）：
 
-它會：`git pull main` → 建立/刷新 repo `.venv`，以 `--upgrade --force-reinstall` 對齊 pyproject pins → 依 pin 用 pipx 裝 hippo+cortex → hippo init/hooks/dream service → **停用舊 `paulshaclaw-manager`/`demo-manager` 單元** → `cortex install service` + enable → 確保 monitor 設定 → F1 自停 gate 健檢。runtime 狀態（`~/.agents/control`、`~/.agents/memory`）**零遷移**沿用。
+   ```bash
+   systemctl --user disable --now cortex-manager.timer cortex-manager.service cortex-monitor.service
+   ```
 
-**踩坑備忘**（cutover 實戰）：服務的 python 指向要**持久（pipx）**、勿用 `/tmp` venv；monitor 反覆失敗會被 systemd 限流，需 `systemctl --user reset-failed`；cortex pin 須含 F1 修正（manager 自停，見 cortex issue #2），否則 `cortex-manager.service` 會啟動即自停。
+   若 `~/.agents/core/runtime/cortex-manager.env` 的 `PSC_REPO_ROOT` 指向別的 repo，這組 units 是替那個
+   repo 裝的，請先確認再停用。
+
+2. 從裝過舊版的 venv 移除舊套件，或直接刪除並重建該 venv（`pip install --upgrade --force-reinstall`
+   不會移除它）。下列指令只需執行符合自己安裝方式的：
+
+   ```bash
+   .venv/bin/python -m pip uninstall paulsha-cortex                    # §B 的 repo .venv
+   ~/.venv-paulshaclaw/bin/python -m pip uninstall paulsha-cortex      # §A 的手動 venv
+   pipx runpip paulshaclaw uninstall paulsha-cortex                    # §A 的 pipx 安裝（paulshaclaw 自己的 venv）
+   pipx uninstall paulsha-cortex                                       # 另外用 pipx 裝過 cortex CLI
+   ```
+
+   若步驟 1 決定保留那組 units，不要移除它們使用的 cortex 安裝（`cortex-manager.env` 的 `PY` 就是它們用的
+   Python，通常屬於 pipx 裝的 cortex CLI），否則 units 下次啟動就會失敗；只清掉其他 venv 裡的套件。
+
+3. 依 §B 刷新 repo `.venv`（或依 §A 換裝新 wheel）、依 paulsha-hippo 文件安裝記憶平面，並依 §E 讓
+   paulshaclaw 連上 Thala 的 consumer socket。
+
+`scripts/cutover-to-planes.sh` 已整支退役：執行時只印替代做法、不做任何事、回傳非零。
+
+### E. 連接 Thala monitor（唯讀 consumer，WP-C6／C7）
+
+cockpit JOBS 與 Telegram `/manager status` 透過 Thala 的**唯讀 consumer socket**（monitor 協定 3，一行
+JSON 請求／回覆）查詢；不讀 Thala 的 SQLite、不送任何寫入。
+
+**Thala 版本需求**：必須是支援 monitor 協定 3、且提供唯讀 consumer socket 的版本；較早的 Thala 沒有這個
+socket，cockpit JOBS 與 `/manager status` 就查不到狀態（operator shell 其餘功能不受影響）。截至 2026-12-23，
+paulsha-thala 的 `main`（`d5546dd`）與 `v0.0.1` 都還是協定 2，**尚未包含**這個 socket；安裝前先確認該版本的
+runbook 目錄有 `monitor-consumer.md`，群組與 socket 的建立方式也在那份 runbook。socket 與它的 consumer 群組由
+Thala 部署端設定，執行 paulshaclaw 的帳號必須加入該群組。
+
+| 環境變數 | 說明 |
+|---|---|
+| `PSC_THALA_CONSUMER_SOCKET` | consumer socket 路徑。直接部署：UID 模式 `/run/thala-<instance>/consumer/monitor.sock`、同 UID 模式 `R/consumer/monitor.sock` |
+| `THALA_HOST_ROOT` | 容器部署且未設上一項時，使用 `${THALA_HOST_ROOT}/monitor-consumer/sock/monitor.sock`（bind mount 的 consumer socket） |
+| `PSC_THALA_POLL_SECONDS` | cockpit 背景輪詢間隔，預設與最小值皆為 30 秒，上限 3600 秒 |
+| `PSC_THALA_STATUS_DEADLINE_SECONDS` | Telegram `/manager status` 查詢 Thala 的整體期限，預設 3 秒，上限 30 秒 |
+| `PSC_THALA_CURSOR_PATH` | 事件 cursor 與 DB／runtime 身分的保存位置，預設 `~/.agents/state/thala-consumer/cockpit-cursor.json` |
+
+未設定或連不上時，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded，不會當掉；協定版本不符時顯示不相容。
+cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 身分改變時丟棄 cursor，重查 status 與 decision queue。
+因為協定 3 沒有「取目前通知序號」的查詢，重查後從 `oldest - 1` 接續並重播保留期內的事件（有些已反映在剛重查的 status 裡）；
+事件只是提示、處理端冪等，重播不改變結果——這是與規格「從目前的序號接續」的差異，細節見
+[`paulshaclaw/thala/consumer.py`](./paulshaclaw/thala/consumer.py) 的模組說明。cursor 檔讀寫失敗只在面板標示警告，不影響顯示。
 
 **安全 / 不入庫**：secret、token、個人狀態一律放 repo 外（`~/.config/...`、`~/.agents/...`）。請勿把任何真實密鑰、內網主機名、客戶 / 專案代號寫進 repo。
 
@@ -270,23 +310,25 @@ scripts/cutover-to-planes.sh            # 預設對本 repo；或傳 <repo 路�
 
 ## Usage
 
-- `psc coordinator ...` / `psc deck ...` / `psc monitor ...`：**shim 到 `paulsha-cortex` CLI**；若未安裝 cortex，會印出 tombstone 與安裝指引。
+- `psc coordinator ...` / `psc deck ...` / `psc monitor ...`：已於 Thala M6 退役，只印替代做法（cockpit JOBS、`/manager status`）。
 - `psc memory ...`：印出已遷移至 `paulsha-hippo` 的指引。
-- [`scripts/start.sh`](./scripts/start.sh)：委派 cortex `install service` / `enable --now`，必要時退回本地 fallback；同時串起 bot、cost footer 與 cockpit 所需的 operator shell 行為。
+- [`scripts/start.sh`](./scripts/start.sh)：串起 bot、cost footer、dream 與 cockpit 所需的 operator shell 行為；不管理任何編排平面服務。
+- Telegram：`/manager status` 查 Thala（open claim 數、待回答、需處理、執行中的 job）；`/manager tick` 與 `/dispatch <task_id>` 已停用（`/dispatch %<pane> <訊息>` 照常轉送到 tmux pane）。
 - **bot 主動告警**（掛在 listener 既有的 polling 迴圈，不另起常駐進程；只通知、不做容量治理）：
   - bro-queue 積壓超過 `PSC_BRO_QUEUE_ALERT_THRESHOLD_SECONDS`（預設 600 秒）未消化時告警（#275）。
   - 主機 `MemAvailable` 低於 `PSC_MEM_ALERT_LOW_MB`（預設 3072）時告警一次，附 RSS 用量前幾名（依程序名稱彙總）；回到 `PSC_MEM_ALERT_RECOVER_MB`（預設 4096）以上送恢復通知。`PSC_MEM_ALERT_DISABLED=1` 關閉（#379）。
 - **磁碟容量監控**：listener 每 20 分鐘檢查 `/`，低於 `PSC_SPACE_WARN_GB=100`／`PSC_SPACE_CRITICAL_GB=50` GiB 分級通知，回到 `PSC_SPACE_RECOVER_GB=120` 才解除；`PSC_SPACE_DISABLED=1` 停用。狀態寫至 `$HOME/.agents/state/space-monitor.json`（支援 `PSC_STATE_ROOT`），有界掃描與四類建議皆不執行刪除；VHDX 未知時為 null。完整環境變數與範例見 [容量監控操作說明](docs/ops/space-monitor.md)。
   - 掃描設定：`PSC_SPACE_INTERVAL_SECONDS`（1200）、`PSC_SPACE_SCAN_SECONDS`（10）、`PSC_SPACE_TOP_N`（10）、`PSC_SPACE_SCAN_ROOTS`、`PSC_SPACE_EXCLUDES`。
   - 建議設定：`PSC_SPACE_TARGET_IDLE_HOURS`（24）、`PSC_SPACE_TMP_IDLE_HOURS`（6）、`PSC_SPACE_MERGE_TARGET`（`origin/main`）、`PSC_SPACE_CI_BRANCH_PATTERNS`（`ci/*:*-ci-*`）；`PSC_SPACE_VHDX_PATH` 可指定已確認可讀的 VHDX。
-- 讀設計時，先看本 README 的 repo 定位，再對照 [`docs/`](./docs/)、[`openspec/`](./openspec/) 與兩個外部 plane repo。
+- 讀設計時，先看本 README 的 repo 定位，再對照 [`docs/`](./docs/)、[`openspec/`](./openspec/) 與外部 repo（paulsha-hippo、paulsha-thala）。
 
 ---
 
 ## 遷移備忘
 
 - **#125 起**：記憶 pipeline 實作移至 `paulsha-hippo`；本 repo 保留整合與 pin。
-- **本次 cortex cutover 後**：`manager / persona / control / deck / monitor` 實作移至 `paulsha-cortex`；本 repo 保留 shell-facing consumer 與 CLI shim。
+- **cortex cutover（歷史）**：`manager / persona / control / deck / monitor` 實作曾移至 `paulsha-cortex`。
+- **Thala M6（WP-C6～C10）**：paulshaclaw 不再依賴 `paulsha-cortex`；狀態改讀 Thala monitor 的唯讀 consumer socket，舊寫入入口停用，啟動入口與發行檢查都不再安裝或啟動舊治理平面。
 - README 若提到 Stage 4，請視為**治理平面歷史脈絡**，而非「這些模組仍在本 repo」。
 
 ---
@@ -410,6 +452,6 @@ MIT License，著作權人 `Copyright (c) 2026 Paul Chen (hamanpaul)`。完整�
 **paulshaclaw** is now the **operator shell** for a personal agent OS. The repository keeps shell / integration / operator-facing surfaces such as `core`, `bot`, `cockpit`, `cost`, `deploy`, and `security`, while two major planes live elsewhere:
 
 - **Memory plane** → [paulsha-hippo](https://github.com/hamanpaul/paulsha-hippo)
-- **Governance plane** (`coordinator`, `control`, `deck`, `persona`, `monitor`) → [paulsha-cortex](https://github.com/hamanpaul/paulsha-cortex)
+- **Orchestration** → [paulsha-thala](https://github.com/hamanpaul/paulsha-thala) (since Thala M6; replaces the retired paulsha-cortex governance plane)
 
-`psc coordinator|deck|monitor` are shimmed to the cortex CLI, and `scripts/start.sh` delegates cortex service installation/startup before wiring the local operator shell surfaces together.
+paulshaclaw reads Thala state only through the read-only monitor consumer socket (protocol 3, `PSC_THALA_CONSUMER_SOCKET`). The old write entrypoints (`/dispatch <task_id>`, `/manager tick`, cockpit `t`) are disabled, `psc coordinator|deck|monitor` are retired, and neither `scripts/start.sh` nor the `paulshaclaw` launcher installs or starts any orchestration service.

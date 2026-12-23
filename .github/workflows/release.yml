@@ -101,12 +101,15 @@ jobs:
           /tmp/clean-venv/bin/python -m pip install "$wheel"
           # 必須在非 repo root 執行，避免 cwd 污染 sys.path 載到 checkout source。
           ( cd /tmp && /tmp/clean-venv/bin/python -c "
+          import importlib.util
           import paulshaclaw
-          import paulsha_cortex, paulsha_hippo, paulsha_hippo.lib.lifecycle
+          import paulsha_hippo, paulsha_hippo.lib.lifecycle
           import paulshaclaw.cost.config, paulshaclaw.cockpit, textual
+          import paulshaclaw.thala.monitor
           from pathlib import Path
           import paulshaclaw.cockpit as c
           assert (Path(c.__file__).parent / 'cockpit.tcss').exists(), 'cockpit.tcss 未隨安裝'
+          assert importlib.util.find_spec('paulsha' + '_cortex') is None, '依賴閉包仍含舊治理平面套件'
           print('import closure + tcss OK')
           " )
           # psc 是 dispatcher：未知子命令印 usage 到 stderr 並回 2，沒有 --help。

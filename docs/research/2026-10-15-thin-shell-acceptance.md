@@ -102,7 +102,7 @@ Presentation 比較另於 05:30 UTC 取樣，兩版本 snapshot digest 相同（
 | 找卡住原因 | ① `cortex status`；② 定位 attention；③ 讀 blocking_reason.detail／reason。3 步、14 筆有原因 | bot procedure：① `/manager status`；② 讀 attention 的 reason。候選本地驗證 14/14；舊版找不到，必須再走原生路徑。未實測聊天 UI 步時 |
 | 找所需決策 | ① 讀 snapshot；② 定位 attention 工作；③ 讀 next_actions／next_step_hint。3 步、14 筆有候選動作 | 候選與原因同列給上游動作／hint；本地資料檢索不需第二份 state。提示不保證可直接執行，authority／expected-run 等仍由 Cortex 驗證 |
 
-直接 API 的對照步驟是以 **已安裝 interpreter** import `control.client.read_status`、呼叫
+直接 API 的對照步驟是以 **已安裝 interpreter** import `control.client.read_status`、呼叫 <!-- doc-drift-ignore -->
 一次，再讀同樣欄位。其約 0.4 ms 不能拿來和 CLI 約 200 ms 比為「人工快 500 倍」；兩者
 計時邊界不同。bot 的 8,443 字摘要仍可能造成閱讀負擔，沒有證據支持擴張 dashboard 或 widget。
 

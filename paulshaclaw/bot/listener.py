@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from paulshaclaw.bot.telegram import TelegramCommandRouter
-from paulsha_cortex.control.client import ControlPlaneCoordinator
 from paulshaclaw.core.config import AppConfig, load_config
 from paulshaclaw.core.command_registry import CommandRegistry, load_default_command_registry
 from paulshaclaw.core.daemon import PaulShiaBroDaemon
@@ -216,29 +215,15 @@ def validate_bot_identity(
     return identity
 
 
-class UnavailableCoordinator:
-    def create_job(self, *, phase: str, scope: str, payload: dict[str, object]) -> dict[str, object]:
-        raise ValueError("coordinator backend 未設定")
-
-
-def _build_coordinator(config: AppConfig) -> UnavailableCoordinator | ControlPlaneCoordinator:
-    backend = config.coordinator.backend
-    if backend is None:
-        return UnavailableCoordinator()
-    if backend == "control":
-        return ControlPlaneCoordinator()
-    if backend == "local":
-        raise ValueError("coordinator backend local 為 test-only")
-    raise ValueError(f"不支援的 coordinator backend: {backend}")
-
-
 def build_dispatch_guard_daemon(
     config: AppConfig,
     command_registry: CommandRegistry | None = None,
 ) -> PaulShiaBroDaemon:
+    """bot 用的 daemon。M6 起派工與 manager tick 一律停用（WP-C8），狀態查詢走
+    thala 唯讀 consumer 入口（WP-C7）；config 的 ``coordinator`` 區段僅為相容保留、
+    不再選擇任何編排後端。"""
     return PaulShiaBroDaemon(
         config=config,
-        coordinator=_build_coordinator(config),
         command_registry=command_registry,
     )
 

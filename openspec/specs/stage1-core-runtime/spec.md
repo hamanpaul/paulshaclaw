@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change stage1-baseline. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Daemon status command
 
 The PaulShiaBro daemon SHALL expose a `/status` command that returns a JSON object describing the current runtime snapshot. The JSON payload MUST contain exactly the keys `ok`, `daemon`, `project`, `pane_count`, and `allowed_user_count`. `ok` MUST be boolean; `daemon` and `project` MUST be strings derived from the loaded config; `pane_count` MUST be the integer length of the configured pane assignments; `allowed_user_count` MUST be the integer length of the Telegram authorization whitelist.
@@ -11,20 +13,6 @@ The PaulShiaBro daemon SHALL expose a `/status` command that returns a JSON obje
 
 - **WHEN** a caller invokes `/status` on a daemon loaded with a config that declares a `daemon_name`, `default_project`, three pane assignments, and two allowed user ids
 - **THEN** the returned JSON MUST satisfy `{"ok": true, "daemon": <daemon_name>, "project": <default_project>, "pane_count": 3, "allowed_user_count": 2}`
-
-### Requirement: Daemon dispatch command
-
-The daemon SHALL expose a `/dispatch <task_id>` command that forwards to the coordinator seam and returns a JSON object containing exactly the keys `ok`, `job_id`, `phase`, and `scope`. The `phase` MUST equal the configured `coordinator.phase`. The `scope` MUST equal the supplied `task_id`. The payload passed to the coordinator MUST be the configured `coordinator.default_payload` with a `task_id` key added. A `/dispatch` without a `task_id` MUST raise an error before any coordinator call.
-
-#### Scenario: Dispatch forwards task to coordinator
-
-- **WHEN** a caller invokes `/dispatch job-42` on a daemon whose config declares `coordinator.phase = "build"` and `coordinator.default_payload = {"project": "paulshaclaw"}`
-- **THEN** the coordinator MUST be called once with `phase="build"`, `scope="job-42"`, and `payload={"project": "paulshaclaw", "task_id": "job-42"}`; and the returned JSON MUST contain `ok=true`, `phase="build"`, and `scope="job-42"`
-
-#### Scenario: Dispatch rejects missing task id
-
-- **WHEN** a caller invokes `/dispatch ` (empty task id)
-- **THEN** the daemon MUST raise a validation error and MUST NOT call the coordinator
 
 ### Requirement: Config loader precedence
 
@@ -44,15 +32,6 @@ The config loader SHALL resolve the config file path using a fixed precedence: t
 
 - **WHEN** the loaded JSON lacks the `pane_assignments` key
 - **THEN** the loader MUST raise a validation error whose message contains `config.pane_assignments`
-
-### Requirement: Coordinator seam
-
-The daemon runtime SHALL define a `CoordinatorClient` Protocol that exposes exactly one method: `create_job(*, phase: str, scope: str, payload: dict) -> dict`. The runtime MUST ship a default `LocalCoordinator` implementation that returns a dict containing `job_id`, `phase`, `scope`, and the echoed `payload`. Consumers (Stage 3, etc.) MUST be able to inject an alternative `CoordinatorClient` via the daemon constructor without modifying daemon source code.
-
-#### Scenario: Custom coordinator is honored
-
-- **WHEN** a caller constructs the daemon with a custom `CoordinatorClient` that records every call
-- **THEN** invoking `/dispatch` MUST route through the custom coordinator and MUST NOT fall back to `LocalCoordinator`
 
 ### Requirement: CLI entry point
 
@@ -110,28 +89,14 @@ The Telegram listener SHALL require `PSC_TELEGRAM_BOT_TOKEN` from the environmen
 - **WHEN** `PSC_TELEGRAM_EXPECTED_USERNAME=expected_bot` is set and Telegram `getMe` returns username `other_bot`
 - **THEN** the listener MUST exit non-zero before polling updates
 
-### Requirement: Telegram production dispatch guard
-
-The integrated Telegram listener SHALL NOT report `/dispatch` success through `LocalCoordinator`. If no real coordinator backend is configured for the listener, `/status` MAY continue to work, but `/dispatch <task_id>` MUST return a clear failure message containing `coordinator backend 未設定` and MUST NOT return a fake local job id.
-
-#### Scenario: Dispatch without backend fails closed
-
-- **WHEN** the Telegram listener is started without a configured real coordinator backend and an authorized user sends `/dispatch sample-task`
-- **THEN** the reply MUST indicate `coordinator backend 未設定` and MUST NOT contain a `local-` job id
-
-#### Scenario: Unit tests can still inject fake coordinator
-
-- **WHEN** a unit test constructs `PaulShiaBroDaemon` with an explicit fake coordinator and invokes `/dispatch sample-task`
-- **THEN** the daemon MUST call the injected fake coordinator and MAY return the fake job id for test assertions
-
 ### Requirement: Local integrated startup includes Telegram service
 
-The repository SHALL provide `scripts/start.sh` as a local integrated startup script that launches monitor and Telegram listener as background services, then runs cockpit TUI in the foreground. When the cockpit exits normally, receives Ctrl+C, or the script receives TERM, the script MUST terminate and wait for both background services. Telegram listener logs MUST be written to `~/.agents/log/telegram.log`.
+The repository SHALL provide `scripts/start.sh` as a local integrated startup script that launches the Telegram listener (when configured) and the other operator-shell services in the background, then runs the cockpit TUI. It MUST NOT install, detect, or start any orchestration-plane service. When the cockpit exits normally, receives Ctrl+C, or the script receives TERM, the script MUST terminate and wait for every background service it started. Telegram listener logs MUST be written to `~/.agents/log/telegram.log`.
 
 #### Scenario: Ctrl+C terminates background services
 
-- **WHEN** `scripts/start.sh` has started monitor and Telegram listener in the background and the foreground cockpit receives Ctrl+C
-- **THEN** the script MUST terminate both background services before exiting
+- **WHEN** `scripts/start.sh` has started the Telegram listener in the background and the cockpit receives Ctrl+C
+- **THEN** the script MUST terminate every background service it started before exiting
 
 #### Scenario: Normal cockpit exit terminates Telegram listener
 
@@ -167,7 +132,7 @@ The repository SHALL provide `config/paulshaclaw-stage1.sample.json` as a loadab
 
 ### Requirement: Smoke test harness
 
-Stage 1 SHALL ship a smoke test suite at `tests/test_stage1_smoke.py` that collectively exercises: config loader happy path, config loader env fallback, config loader missing-field rejection, daemon `/status`, daemon `/dispatch` (with a fake coordinator to assert call args), TUI pane listing, Telegram router authorized route, Telegram router unauthorized rejection, Telegram router invalid-command surface, CLI success path, CLI clean-error path, and CLI env-config path. All cases MUST be executable via `python -m unittest discover -s tests` and MUST exit with zero failures.
+Stage 1 SHALL ship a smoke test suite at `tests/test_stage1_smoke.py` that collectively exercises: config loader happy path, config loader env fallback, config loader missing-field rejection, daemon `/status`, daemon `/dispatch <task_id>` returning the disabled reply, TUI pane listing, Telegram router authorized route, Telegram router unauthorized rejection, Telegram router invalid-command surface, CLI success path, CLI clean-error path, and CLI env-config path. All cases MUST be executable via `python -m unittest discover -s tests` and MUST exit with zero failures.
 
 #### Scenario: Smoke suite passes on merged main
 
@@ -286,14 +251,30 @@ Stage 1 tests SHALL cover command registry loading, generated help, Telegram com
 - **WHEN** an operator runs the Stage 1 unit tests without network access
 - **THEN** tests for Telegram command-menu sync and tmate lifecycle MUST use fake clients or fake command executors and MUST complete without DNS, Telegram API, or tmate.io calls
 
-### Requirement: coordinator backend selection
-bot 啟動路徑 SHALL 依 `coordinator.backend` 設定（env 覆寫 `PSC_COORDINATOR_BACKEND`）選擇 coordinator：未設定 → 維持 `UnavailableCoordinator`（fail-closed，現行為不變）；`"control"` → `ControlPlaneCoordinator`（create_job 寫 dispatch request 並即回 req_id）；`LocalCoordinator` SHALL 標記 test-only 且不得被 production selection 選中。
+### Requirement: Daemon dispatch by task id is disabled
 
-#### Scenario: 未設定維持 fail-closed
-- **WHEN** config 無 backend 且 env 未設
-- **THEN** `/dispatch` 回覆「coordinator backend 未設定」，不產生假 job id（現行測試零回歸）
+The daemon SHALL keep the `/dispatch` command name, but `/dispatch <task_id>` is disabled since Thala M6: it MUST return a JSON object with `ok=false`, `kind="disabled"`, `entrypoint="dispatch"`, the supplied `task_id`, and a `text` explaining that dispatch is disabled. It MUST NOT create a job or a request, start a process, or contact any orchestration backend. `/dispatch %<pane> <message>` MUST still send the message to that tmux pane. A `/dispatch` without arguments MUST raise a validation error.
 
-#### Scenario: control backend 產真 job
-- **WHEN** backend 設 `"control"` 且 manager daemon 運行中
-- **THEN** `/dispatch <slice>` 寫出合法 dispatch request、回覆含 req_id；job_id 隨 done 紀錄可查
+#### Scenario: Dispatch by task id is disabled
 
+- **WHEN** a caller invokes `/dispatch job-42`
+- **THEN** the returned JSON MUST contain `ok=false`, `kind="disabled"`, `entrypoint="dispatch"`, and `task_id="job-42"`, and no request, job, or subprocess MUST be created
+
+#### Scenario: Dispatch rejects missing task id
+
+- **WHEN** a caller invokes `/dispatch ` (empty task id)
+- **THEN** the daemon MUST raise a validation error
+
+### Requirement: Telegram dispatch by task id is disabled
+
+The integrated Telegram listener SHALL answer every authorized `/dispatch <task_id>` with the disabled message (`/dispatch <task_id> 已停用（Thala M6）…`), whatever `coordinator.backend` in the config or `PSC_COORDINATOR_BACKEND` says. It MUST NOT return a job id or a request id. `/status` MUST continue to work.
+
+#### Scenario: Dispatch through Telegram is disabled
+
+- **WHEN** an authorized user sends `/dispatch sample-task` to the Telegram listener
+- **THEN** the reply MUST contain `/dispatch <task_id> 已停用` and MUST NOT contain a job id
+
+#### Scenario: Legacy backend settings do not enable dispatch
+
+- **WHEN** the config sets `coordinator.backend` to `"control"` or `"local"`, or `PSC_COORDINATOR_BACKEND=control` is set, and an authorized user sends `/dispatch sample-task`
+- **THEN** the reply MUST be the same disabled message

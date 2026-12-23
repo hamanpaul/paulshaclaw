@@ -1,4 +1,8 @@
-"""Operator projections must not turn absent authority into execution or success."""
+"""Operator projections must not turn absent authority into execution or success.
+
+M6 起資料來源是 thala monitor（唯讀 consumer 入口）：缺欄位顯示 ``--``、不捏造
+「執行中」或「已結案」；結案只以 ``closure`` 有無判斷（``closed`` 只是 view 提示）。
+"""
 
 import io
 import json
@@ -7,130 +11,106 @@ import pytest
 
 from paulshaclaw.bot.listener import TelegramApiClient, TelegramListener
 from paulshaclaw.bot.telegram import TelegramCommandRouter
-from paulshaclaw.cockpit.app import group_job_rows, jobs_counts_summary, slices_from_status
-from paulshaclaw.cockpit.jobs_panel import build_jobs_nodes, status_style
 from paulshaclaw.core.config import AppConfig, CoordinatorSettings
 from paulshaclaw.core.daemon import PaulShiaBroDaemon
+from paulshaclaw.thala.monitor import ClaimStatus, StatusSnapshot, ThalaMonitorClient
+from paulshaclaw.thala.view import (
+    MARK_RUNNING,
+    MISSING,
+    build_jobs_view,
+)
+from thala_fake_monitor import FakeMonitorServer, FakeMonitorState, claim_status, runtime_view
 
 
-@pytest.mark.parametrize("section,fields", [
-    ("in_flight", {"slice_id": "task-build"}),
-    ("in_flight", {"kind": "workflow_run", "work_id": "task", "current_phase": "build"}),
-    ("slices", {"slice_id": "task-build"}),
-    ("recent_done", {"slice_id": "task-build"}),
-])
-@pytest.mark.parametrize("missing", [None, "", " ", 0])
-def test_absent_authoritative_state_is_unknown(section, fields, missing):
-    # A running/done fallback would fabricate activity/success for this snapshot.
-    item = dict(fields, state=missing, slice_state=missing, gate_state=missing, gate_status=missing)
-    (row,) = slices_from_status({section: [item]})
-    assert row.state == "unknown"
-    assert row.display_state == "unknown"
-    (node,) = build_jobs_nodes(group_job_rows((row,), axis="project"), axis="project")
-    assert node.segments[0][1] == status_style("unknown")[1]
+def _snapshot(*claims: dict, runtime: dict | None = None) -> StatusSnapshot:
+    return StatusSnapshot.parse(
+        {"claims": list(claims), "runtime": runtime or runtime_view(), "degraded": False}
+    )
 
 
-@pytest.mark.parametrize("state", ["submitted", "running", "blocked", "failed", "completed"])
-def test_explicit_live_state_is_not_reinterpreted(state):
-    (row,) = slices_from_status({"in_flight": [{"slice_id": "task-build", "state": state}]})
-    assert row.state == state
-    assert row.display_state == state
-    assert jobs_counts_summary((row,)) == "1 件"
+@pytest.mark.parametrize("missing", [None, "", 0, [], {}])
+def test_absent_identity_fields_render_as_missing_not_guessed(missing):
+    raw = claim_status("claim-a", repo=missing, target_branch=missing, issue=missing, derived_unix=None)
+    view = build_jobs_view(_snapshot(raw), (), now=2_000)
+    (claim,) = view.claims
+    assert (claim.repo, claim.target_branch, claim.issue, claim.project) == (MISSING,) * 4
+    assert claim.freshness == f"推導 {MISSING}"
 
 
-@pytest.mark.parametrize("state", ["failed", "error"])
-def test_recent_failure_keeps_failure_label_and_color(state):
-    rows = slices_from_status({"recent_done": [{"slice_id": "task-build", "gate_status": state}]})
-    (node,) = build_jobs_nodes(group_job_rows(rows, axis="project"), axis="project")
-    assert state in "".join(text for text, _ in node.children[0].segments)
-    assert node.children[0].segments[0][1] == status_style(state)[1]
-    assert jobs_counts_summary(rows) == "0 件"
+def test_no_running_jobs_never_marks_running_or_closed():
+    view = build_jobs_view(_snapshot(claim_status("claim-a")), (), now=2_000)
+    (claim,) = view.claims
+    assert MARK_RUNNING not in claim.marks
+    assert not claim.closed and claim.closure_label == ""
 
 
-def test_archive_preserves_gate_result_without_becoming_live_work():
-    rows = slices_from_status({"recent_done": [{
-        "slice_id": "task-build", "gate_status": "passed", "run_status": "archived",
-    }]})
-    (node,) = build_jobs_nodes(group_job_rows(rows, axis="project"), axis="project")
-    text = "".join(text for text, _ in node.children[0].segments)
-    assert "archived" in text
-    assert "已完成" in text
-    assert jobs_counts_summary(rows) == "0 件"
+def test_closed_view_hint_without_closure_is_not_reported_as_closed():
+    view = build_jobs_view(_snapshot(claim_status("claim-a", closed=True)), (), now=2_000)
+    assert not view.claims[0].closed
 
 
-def test_archived_attention_keeps_lifecycle_and_pending_decision():
-    (row,) = slices_from_status({"recent_done": [{
-        "slice_id": "task-build", "gate_status": "needs_human", "run_status": "archived",
-    }]})
-    assert row.display_state == "archived · 待裁決"
+@pytest.mark.parametrize(
+    ("closure", "label"),
+    [
+        ({"done": {"ship_candidate": "s", "merge_operation": "o", "merge_commit": "c", "closing_operations": []}}, "已結案（done）"),
+        ({"reject": {"reason": "r", "decided_by": "decision-1"}}, "已結案（reject）"),
+        ({"reject": {"reason": "r", "decided_by": "cancel-1"}}, "已結案（cancel）"),
+        ({"future_variant": {}}, "已結案（future_variant）"),
+    ],
+)
+def test_closure_presence_is_the_only_closed_signal(closure, label):
+    view = build_jobs_view(_snapshot(claim_status("claim-a", closure=closure)), (), now=2_000)
+    assert view.claims[0].closed and view.claims[0].closure_label == label
 
 
-def make_router(snapshot):
-    class SnapshotReader:
-        def read_status(self):
-            return snapshot
+def test_open_count_uses_thala_count_and_falls_back_explicitly():
+    claims = (claim_status("claim-a"), claim_status("claim-b", closure={"reject": {"reason": "r", "decided_by": "d"}}))
+    with_tick = build_jobs_view(_snapshot(*claims, runtime=runtime_view(open_claims=7)), (), now=2_000)
+    assert (with_tick.open_count, with_tick.open_count_source) == (7, "thala")
+    without_tick = build_jobs_view(_snapshot(*claims), (), now=2_000)
+    assert (without_tick.open_count, without_tick.open_count_source) == (1, "status")
 
+
+def test_unparseable_claim_entries_are_dropped_not_fabricated():
+    snapshot = StatusSnapshot.parse({"claims": [{"no": "claim"}, "x", None], "runtime": {}, "degraded": False})
+    assert snapshot.claims == ()
+    assert ClaimStatus.parse({}) is None
+
+
+def make_router(state: FakeMonitorState | None = None, server: FakeMonitorServer | None = None):
     config = AppConfig("test", "example", (1,), CoordinatorSettings("build", None, {}), ())
-    daemon = PaulShiaBroDaemon(config, coordinator=object(), manager_client=SnapshotReader())
+    client = ThalaMonitorClient(server.path if server else None, timeout=2)
+    daemon = PaulShiaBroDaemon(config, thala_client=client)
     return TelegramCommandRouter(daemon)
 
 
-def test_bot_exposes_attention_reason_and_available_decision():
-    router = make_router({
-        "updated_at": "2026-10-15T00:00:00Z",
-        "attention": [{
-            "kind": "workflow_run", "work_id": "task", "slice_state": "needs_human",
-            "blocking_reason": {"reason": "verification_failed", "detail": "test failed"},
-            "next_actions": ["retry-verify"],
-            "next_step_hint": "inspect verification evidence",
-        }],
-    })
-    message = router.handle_message(user_id=1, text="/manager status")["message"]
-    assert "task(needs_human)" in message
-    assert "test failed" in message
-    assert "retry-verify" in message
-    assert "inspect verification evidence" in message
-    assert "2026-10-15T00:00:00Z" in message
+def test_bot_exposes_thala_reason_strings_and_question_without_judging_them():
+    state = FakeMonitorState(
+        claims=[
+            claim_status(
+                "claim-a",
+                rendered={"actions": ["", "等待訂閱 sub-x 的週額度重置"], "action_attempts": [None, None]},
+                running_jobs=[{"job": "job-1", "attempt": 1}],
+            )
+        ],
+        queue=[["claim-a", {"resolve_blocked": {"retry_exhausted": "build"}}]],
+    )
+    with FakeMonitorServer(state) as server:
+        message = make_router(server=server).handle_message(user_id=1, text="/manager status")["message"]
+        assert {query["query"] for query in server.queries()} <= {"status", "decision_queue", "inspect"}
+    assert "claim-a" in message
+    assert "等待訂閱 sub-x 的週額度重置" in message
+    assert "待主 agent 回答" in message
+    assert "需 cancel 或調整授權" in message
+    assert "執行中 -- · -- · --" in message  # inspect 不到：stage／persona／agent_model 顯示 --
 
 
-def test_bot_preserves_live_history_and_unknown_states():
-    router = make_router({
-        "in_flight": [{"slice_id": state, "state": state} for state in
-                      ("submitted", "running", "blocked", "failed", "completed")]
-                     + [{"slice_id": "missing", "state": ""}],
-        "recent_done": [{"slice_id": "history", "gate_status": "passed", "run_status": "archived"}],
-    })
-    message = router.handle_message(user_id=1, text="/manager status")["message"]
-    for state in ("submitted", "running", "blocked", "failed", "completed"):
-        assert f"{state}({state})" in message
-    assert "missing(unknown)" in message
-    assert "history(passed)" in message
-    assert "run_status=archived" in message
-
-
-@pytest.mark.parametrize("payload", [{}, {"status": "", "result": {}}, {"status": None}])
-def test_empty_tick_record_does_not_report_done(payload):
-    daemon = make_router({}).daemon
-    message = daemon._format_manager_tick_result("request", payload)
-    assert "manager tick: unknown" in message
-    assert "done" not in message
-    assert "unknown" in message.splitlines()[-1]
-
-
-def test_submitted_tick_without_completion_stays_queued():
-    assert make_router({}).daemon._format_manager_tick_result("request", None) == "queued, check /manager status"
-
-
-def test_failed_tick_without_reason_explicitly_reports_unknown():
-    message = make_router({}).daemon._format_manager_tick_result("request", {"status": "error"})
-    assert "manager tick: error" in message
-    assert "error: unknown" in message
-
-
-def test_bot_attention_without_reason_keeps_unknown_visible():
-    router = make_router({"attention": [{"slice_id": "task-build", "job_state": "failed"}]})
-    message = router.handle_message(user_id=1, text="/manager status")["message"]
-    assert "task-build(failed) reason=unknown" in message
+def test_bot_reports_degraded_when_thala_unavailable(tmp_path):
+    config = AppConfig("test", "example", (1,), CoordinatorSettings("build", None, {}), ())
+    daemon = PaulShiaBroDaemon(config, thala_client=ThalaMonitorClient(str(tmp_path / "absent.sock"), timeout=1))
+    message = TelegramCommandRouter(daemon).handle_message(user_id=1, text="/manager status")["message"]
+    assert "degraded" in message
+    assert "thala 不可用" in message
 
 
 @pytest.mark.parametrize("text", ["failure details\n" * 700, "蝦🦞 &lt;failed&gt; <literal>\n" * 400], ids=["ascii", "unicode-plain-text"])
@@ -143,7 +123,7 @@ def test_long_manager_reply_reaches_transport_as_lossless_plain_text(text):
         requests.append(payload)
         return io.BytesIO(b'{"ok": true, "result": {"message_id": 1}}')
 
-    listener = TelegramListener(client=TelegramApiClient("test", opener=opener), router=make_router({}))
+    listener = TelegramListener(client=TelegramApiClient("test", opener=opener), router=make_router())
     listener._safe_send(chat_id=1, text=text)
     assert len(requests) > 1
     assert "".join(request["text"] for request in requests) == text

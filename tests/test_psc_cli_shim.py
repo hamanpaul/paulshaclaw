@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -9,57 +7,35 @@ import pytest
 from paulshaclaw import cli
 
 
-def _install_fake_cortex(monkeypatch: pytest.MonkeyPatch, *, return_value: int = 0, calls: list[list[str]] | None = None) -> None:
-    package = types.ModuleType("paulsha_cortex")
-    package.__path__ = []  # type: ignore[attr-defined]
-    module = types.ModuleType("paulsha_cortex.cli")
+def _install_import_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """記錄 psc 期間任何對舊治理平面套件的 import／find_spec 嘗試。"""
+    attempts: list[str] = []
+    legacy = "_".join(("paulsha", "cortex"))
+    real_import = __import__
 
-    def fake_main(argv: list[str]) -> int:
-        if calls is not None:
-            calls.append(list(argv))
-        return return_value
+    def spy_import(name, *args, **kwargs):
+        if name.startswith(legacy):
+            attempts.append(name)
+            raise ModuleNotFoundError(name)
+        return real_import(name, *args, **kwargs)
 
-    module.main = fake_main  # type: ignore[attr-defined]
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: object() if name == "paulsha_cortex.cli" else None)
-    monkeypatch.setitem(sys.modules, "paulsha_cortex", package)
-    monkeypatch.setitem(sys.modules, "paulsha_cortex.cli", module)
-
-
-@pytest.mark.parametrize(
-    ("subcommand", "rest", "expected_argv"),
-    [
-        ("coordinator", ["jobs", "--json"], ["jobs", "--json"]),
-        ("deck", ["list"], ["deck", "list"]),
-        ("monitor", ["tail", "worker-1"], ["monitor", "tail", "worker-1"]),
-    ],
-)
-def test_cortex_subcommands_forward_argv(
-    monkeypatch: pytest.MonkeyPatch,
-    subcommand: str,
-    rest: list[str],
-    expected_argv: list[str],
-) -> None:
-    calls: list[list[str]] = []
-    _install_fake_cortex(monkeypatch, return_value=7, calls=calls)
-
-    rc = cli.main([subcommand, *rest])
-
-    assert rc == 7
-    assert calls == [expected_argv]
+    monkeypatch.setattr("builtins.__import__", spy_import)
+    return attempts
 
 
 @pytest.mark.parametrize("subcommand", ["coordinator", "deck", "monitor"])
-def test_cortex_missing_prints_tombstone(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], subcommand: str) -> None:
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: None if name == "paulsha_cortex.cli" else object())
-    monkeypatch.delitem(sys.modules, "paulsha_cortex", raising=False)
-    monkeypatch.delitem(sys.modules, "paulsha_cortex.cli", raising=False)
+def test_retired_orchestration_subcommands_print_tombstone_without_importing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    attempts = _install_import_spy(monkeypatch)
 
     rc = cli.main([subcommand, "anything"])
 
     assert rc == 2
     err = capsys.readouterr().err
-    assert "paulsha-cortex" in err
-    assert "pipx install git+https://github.com/hamanpaul/paulsha-cortex" in err
+    assert f"psc {subcommand} 已於 Thala M6 退役" in err
+    assert "/manager status" in err
+    assert attempts == []
 
 
 def test_memory_tombstone_still_prints_hippo_guidance(capsys: pytest.CaptureFixture[str]) -> None:
@@ -76,7 +52,7 @@ def test_unknown_argv_prints_usage(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert rc == 2
     err = capsys.readouterr().err
-    assert "usage: psc {coordinator|deck|monitor} <args...>" in err
+    assert "usage: psc" in err
     assert "psc（無參數）= paulshaclaw up" in err
 
 
@@ -112,3 +88,4 @@ def test_cli_source_no_longer_routes_to_repo_subtrees() -> None:
     assert f"{prefix}.coordinator" not in source
     assert f"{prefix}.deck" not in source
     assert f"{prefix}.monitor" not in source
+    assert "_".join(("paulsha", "cortex")) not in source
