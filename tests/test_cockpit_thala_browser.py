@@ -28,6 +28,7 @@ from thala_fake_monitor import (
     closure_view,
     doctor_view,
     job_inspect,
+    jobs_view_from,
     runtime_view,
 )
 
@@ -387,6 +388,69 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(len(section.children), 101)
             self.assertIsNone(self.app._exception)
+
+    # -- 從 JOBS 選取的 claim 開啟 ------------------------------------------------
+
+    async def _open_from_jobs(self, pilot, row: int):
+        """游標移到 JOBS 第 ``row`` 列（0 起算）再按 m。"""
+        jobs = self.app.query_one("#global-jobs")
+        await pilot.press("tab", *["down"] * (row + 1))
+        self.assertEqual(jobs.cursor_line, row)
+        return await self._open(pilot)
+
+    def _app_with_jobs(self) -> None:
+        self._use(
+            claims=[
+                claim_status("claim-run", running_jobs=[{"job": "job-1", "attempt": 1}]),
+                claim_status("claim-idle"),
+                claim_status("claim-done", closure={"done": {"merge_commit": "c" * 40}}, closure_unix=1_700_000_000),
+            ]
+        )
+        self.app = make_app(jobs_view=jobs_view_from(self.server.state.claims))
+        self.app.jobs_poller.client = ThalaMonitorClient(self.server.path)
+
+    async def test_opens_at_the_claim_selected_in_jobs(self) -> None:
+        # JOBS：claim-run、它的 job 子列、claim-idle、已結案（收合）。
+        for row, claim in ((0, "claim-run"), (1, "claim-run"), (2, "claim-idle")):
+            with self.subTest(row=row):
+                self._app_with_jobs()
+                async with self.app.run_test(size=(120, 40)) as pilot:
+                    await pilot.pause()
+                    tree = await self._open_from_jobs(pilot, row)
+                    selected = tree.root.children[0]
+                    await self._loaded(pilot, selected)
+                    self.assertEqual(selected.data.key, claim)
+                    self.assertTrue(selected.is_expanded)
+                    self.assertIs(tree.cursor_node, selected)
+                    self.assertGreater(len(selected.children), 5)
+                    # 其他各節仍在下面，而且沒有查詢。
+                    self.assertEqual(self._labels(tree.root)[1:], [entry.label for entry in thala_browser.SECTIONS])
+                    self.assertEqual({query["claim"] for query in self.server.queries()}, {claim})
+                    self.server.requests.clear()
+
+    async def test_opens_at_a_closed_claim_selected_in_jobs(self) -> None:
+        self._app_with_jobs()
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("tab", *["down"] * 4, "enter", "down")
+            tree = await self._open(pilot)
+            selected = tree.root.children[0]
+            await self._loaded(pilot, selected)
+            self.assertEqual(selected.data.key, "claim-done")
+            lines = "\n".join(self._screen_lines(tree))
+            self.assertIn("c" * 40, lines)
+
+    async def test_opens_at_the_top_when_no_claim_is_selected(self) -> None:
+        self._app_with_jobs()
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            tree = await self._open_from_jobs(pilot, 3)  # 「已結案」群組列不是 claim
+            self.assertEqual(len(tree.root.children), len(thala_browser.SECTIONS))
+            await pilot.press("escape")
+            # JOBS 收合或沒有資料時，之前的游標不算數。
+            await pilot.press("up", "j")
+            tree = await self._open(pilot)
+            self.assertEqual(len(tree.root.children), len(thala_browser.SECTIONS))
 
     # -- 標籤 -----------------------------------------------------------------
 

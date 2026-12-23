@@ -3,6 +3,7 @@
 - 只經唯讀 consumer socket 查詢。每次查詢各自一條連線、期限 5 秒，在 daemon 執行緒執行，結果以
   message 交回 UI；不用 Textual 的 thread worker，否則離開 cockpit 要等查詢結束。
 - 不自動更新：節點上標示取得時間，``r`` 重查游標所在的節點。
+- 從 JOBS 選取的 claim 開啟時，該 claim 放在最上面並直接展開，其餘各節照常在下面。
 
 節點內容（查什麼、怎麼列）在 ``thala_entries``；本模組只管畫面。
 """
@@ -14,7 +15,7 @@ from typing import Callable
 
 from paulshaclaw.thala.monitor import MonitorSession, ThalaMonitorClient
 
-from .thala_entries import SECTIONS, Entry, Loaded, clean_line, clean_text, error_text
+from .thala_entries import SECTIONS, Entry, Loaded, claim_entry, clean_line, clean_text, error_text
 
 try:
     from rich.text import Text
@@ -139,9 +140,10 @@ if _HAS_TEXTUAL:
                 self.node = node
                 self.result = result
 
-        def __init__(self, client: ThalaMonitorClient) -> None:
+        def __init__(self, client: ThalaMonitorClient, claim: str | None = None) -> None:
             super().__init__()
             self._client = client
+            self._claim = claim
             self._slots = threading.BoundedSemaphore(MAX_QUERIES)
             self._loading: set[int] = set()
             self._fetched: dict[int, str] = {}  # 已載入的節點 → 取得時間
@@ -154,7 +156,8 @@ if _HAS_TEXTUAL:
 
         def on_mount(self) -> None:
             tree = self.query_one(ThalaTree)
-            for entry in SECTIONS:
+            selected = (claim_entry(self._claim, expand=True),) if self._claim else ()
+            for entry in (*selected, *SECTIONS):
                 self._add(tree.root, entry, {})
             tree.cursor_line = 0
 
@@ -317,5 +320,5 @@ else:  # pragma: no cover - fallback when textual not installed
     class ThalaBrowser(ModalScreen):  # type: ignore[no-redef]
         """textual 缺席時的退化 stub，讓 import 不炸。"""
 
-        def __init__(self, client: ThalaMonitorClient) -> None:
+        def __init__(self, client: ThalaMonitorClient, claim: str | None = None) -> None:
             super().__init__()

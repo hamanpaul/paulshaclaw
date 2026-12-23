@@ -467,7 +467,17 @@ class CockpitApp(App[None]):
         if self._background_actions_blocked():
             return
         self._last_click = None
-        self.push_screen(ThalaBrowser(self.jobs_poller.client))
+        self.push_screen(ThalaBrowser(self.jobs_poller.client, self._jobs_cursor_claim()))
+
+    def _jobs_cursor_claim(self) -> str | None:
+        """JOBS 游標所在的 claim（停在它的子列也算）；沒有選到 claim 回 None。"""
+        try:
+            key = self._main_widget("#global-jobs", JobsPanel).cursor_node.data
+        except Exception:  # 還沒選過、JOBS 收合，或沒有 textual
+            return None
+        claim = str(key).partition("/")[0]  # 子列的 key 是「claim/…」；claim ID 不含 /
+        view = self._last_jobs_view
+        return claim if view is not None and any(item.claim == claim for item in view.claims) else None
 
     def action_manager_tick(self) -> None:
         """`t`：舊 manager tick 已停用（WP-C8）——只提示，不送請求、不起執行緒。"""
