@@ -430,6 +430,29 @@ def test_large_batches_are_split_and_stay_in_order(monkeypatch) -> None:
     assert [page.rows[0].values["n"] for page in pages] == list(range(250))
 
 
+def test_a_batch_of_long_requests_and_replies_does_not_block_both_sides() -> None:
+    """thala 逐筆讀、逐筆回；回覆沒人收時它就停止讀請求，兩邊不能都停在寫入。"""
+    ours, theirs = socket.socketpair()
+    long = "x" * 300_000
+
+    def serve() -> None:
+        with theirs, theirs.makefile("rwb") as stream:
+            for line in stream:
+                name = json.loads(line)["query"]["table"]
+                stream.write(json.dumps({"table_rows": {"columns": [name, long], "rows": []}}).encode() + b"\n")
+                stream.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    session = MonitorSession(ours, timeout=5, protocol=3, supported_protocols=(3,))
+    names = [str(n) for n in range(10)]
+    queries = [{"query": "table_rows", "table": name, "filter": {"note": long}} for name in names]
+    replies = session.request_all(queries, "table_rows")
+    session.close()
+    thread.join(timeout=2)
+    assert [reply["columns"][0] for reply in replies] == names
+
+
 def test_client_never_sends_write_shaped_queries() -> None:
     """consumer 只送唯讀查詢；本模組沒有 submit／decide／cancel 之類的請求。"""
     names = {

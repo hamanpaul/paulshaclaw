@@ -691,7 +691,7 @@ def load_job(session: MonitorSession, claim: str, ref: JobRef) -> Loaded:
     history = _history_entry("這次 attempt 的資料列", {"job_id": ref.job, "attempt": ref.attempt}, _JOB_LINKS)
     try:
         reply = session.inspect(claim, ref)
-    except MonitorReplyError as exc:  # 例如整份超過單行上限；資料表是另外查的，仍看得到
+    except ThalaMonitorError as exc:  # 例如整份超過單行上限、逾時；資料表展開時另外連線查，仍看得到
         reason = error_text(exc)
         return Loaded((Entry(key="!", label=f"⚠ {reason}", text=lambda: reason), history), "⚠ 讀不到執行內容")
     data = reply["job"]

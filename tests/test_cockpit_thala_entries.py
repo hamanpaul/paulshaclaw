@@ -821,11 +821,15 @@ def test_job_list_falls_back_to_the_reply_when_the_jobs_table_cannot_be_used() -
     assert [_row(child) for child in jobs.children] == ["job-1#1  執行中", "job-9#1"]
 
 
-def test_job_tables_stay_reachable_when_inspect_fails() -> None:
-    """輸出超過單行上限時 inspect 只回 malformed；資料表是另外查的。"""
+@pytest.mark.parametrize("reply", [{"error": "malformed"}, {"job": "x" * (4 * 1024 * 1024)}])
+def test_job_tables_stay_reachable_when_inspect_fails(reply) -> None:
+    """輸出超過單行上限時 inspect 只回 malformed；整條連線不能再用時（逾時、斷線、回覆過大）也一樣。"""
     server = FakeMonitorServer(FakeMonitorState(tables=_tables()))
-    server.overrides["inspect"] = lambda query: {"error": "malformed"}
-    with _session(server) as session:
-        loaded = load_job(session, "claim-a", JobRef("job-1", 1))
-        assert loaded.note == "⚠ 讀不到執行內容" and "回覆過大" in loaded.entries[0].text()
-        assert _rowids(_history(loaded.entries).load(session))["job_results"] == [1]
+    server.overrides["inspect"] = lambda query: reply
+    with server:
+        client = ThalaMonitorClient(server.path, timeout=5)
+        with client.session() as session:
+            loaded = load_job(session, "claim-a", JobRef("job-1", 1))
+        assert loaded.note == "⚠ 讀不到執行內容" and "過大" in loaded.entries[0].text()
+        with client.session() as session:  # 瀏覽器每次展開都另開連線
+            assert _rowids(_history(loaded.entries).load(session))["job_results"] == [1]

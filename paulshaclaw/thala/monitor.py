@@ -38,8 +38,10 @@ MAX_JSON_LINE = 4 * 1024 * 1024
 REPLY_TOO_LARGE = "thala monitor 回覆過大（超過 4 MiB 單行上限）"
 #: 單一請求逾時秒數（client.rs 的 CLIENT_REQUEST_TIMEOUT）。
 DEFAULT_TIMEOUT_SECONDS = 5.0
-#: 一次送出的查詢數上限；全部送完才開始收，太多會讓兩邊都卡在寫入。
+#: 一次送出的查詢數與總長度上限。全部送完才開始收：總長度要遠小於 socket 緩衝區（Linux 預設約 208 KiB），
+#: 否則 thala 卡在寫回覆、不再讀請求時，這邊也會卡在寫入。
 MAX_PIPELINE = 100
+MAX_PIPELINE_BYTES = 64 * 1024
 #: ``table_rows`` 每頁筆數，也是 thala 的上限。
 ROWS_PER_PAGE = 100
 
@@ -700,16 +702,15 @@ class MonitorSession:
             return None
         return self.deadline - self._clock()
 
-    def _exchange(self, queries: Sequence[Mapping[str, object]], protocol: int) -> list[object]:
-        payloads = [
-            json.dumps({"protocol": protocol, "query": dict(query)}, ensure_ascii=False, separators=(",", ":")).encode(
-                "utf-8"
-            )
-            + b"\n"
-            for query in queries
-        ]
-        if any(len(payload) > MAX_JSON_LINE for payload in payloads):
+    @staticmethod
+    def _encode(query: Mapping[str, object], protocol: int) -> bytes:
+        request = {"protocol": protocol, "query": dict(query)}
+        payload = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(payload) > MAX_JSON_LINE:
             raise ThalaMonitorError("monitor request exceeds 4 MiB")
+        return payload
+
+    def _exchange(self, payloads: Sequence[bytes]) -> list[object]:
         deadline = self._clock() + self._timeout
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
@@ -742,7 +743,7 @@ class MonitorSession:
         if self._broken:
             raise ThalaUnavailable("thala monitor 連線已中斷")
         attempted = self.protocol
-        (reply,) = self._exchange([query], attempted)
+        (reply,) = self._exchange([self._encode(query, attempted)])
         kind, body = self._split(reply)
         if kind == "error":
             error = _decode_error(body)
@@ -751,7 +752,7 @@ class MonitorSession:
                 if supported is None or supported not in self.supported_protocols or supported == attempted:
                     raise IncompatibleProtocol(supported, attempted)
                 self.protocol = supported
-                (reply,) = self._exchange([query], supported)
+                (reply,) = self._exchange([self._encode(query, supported)])
                 kind, body = self._split(reply)
                 if kind == "error":
                     retry_error = _decode_error(body)
@@ -772,9 +773,15 @@ class MonitorSession:
         """
         if self._broken:
             raise ThalaUnavailable("thala monitor 連線已中斷")
+        batches: list[list[bytes]] = [[]]
+        for payload in (self._encode(query, self.protocol) for query in queries):
+            batch = batches[-1]
+            if len(batch) == MAX_PIPELINE or (batch and sum(map(len, batch)) + len(payload) > MAX_PIPELINE_BYTES):
+                batches.append(batch := [])
+            batch.append(payload)
         results: list[object] = []
-        for at in range(0, len(queries), MAX_PIPELINE):
-            for kind, body in map(self._split, self._exchange(queries[at : at + MAX_PIPELINE], self.protocol)):
+        for batch in filter(None, batches):
+            for kind, body in map(self._split, self._exchange(batch)):
                 if kind == "error":
                     results.append(_decode_error(body))
                 elif kind != expect:
