@@ -14,7 +14,7 @@ and this project adheres to Semantic Versioning.
   - 執行環境與診斷：monitor 不計算的欄位標示「未計算」，monitor 不做的資料完整性檢查另外列出；Core 超過 3 分鐘沒有 tick 時加上警告。
   - 待回答、未結案與已結案的 claim（已結案為全部，每頁 100 件，可往前翻）；展開 claim 看所有欄位與它提到的 job，再展開 job 看輸入、結果、用量與選模紀錄。
   - JOBS 的游標停在 claim 上時，`m` 直接開到該 claim。
-- `PSC_THALA_CONSUMER_SOCKET` 與 `THALA_HOST_ROOT` 都沒設時，自動使用同 UID 直接部署的標準 socket（`$XDG_RUNTIME_DIR/thala-default/consumer/monitor.sock`，須屬於目前帳號）。
+- `PSC_THALA_CONSUMER_SOCKET` 與 `THALA_HOST_ROOT` 都沒設時，若同 UID 直接部署的標準位置 `$XDG_RUNTIME_DIR/thala-default/consumer/monitor.sock` 在啟動當下存在、是 socket（不接受 symlink）且屬於目前帳號，就直接使用；否則維持「未設定」。
 
 ### Changed
 - JOBS 的結案群改標示「最近結案 N 件（全部：m）」，依結案時間由新到舊排列；`/manager status` 的件數用同一個名稱。
