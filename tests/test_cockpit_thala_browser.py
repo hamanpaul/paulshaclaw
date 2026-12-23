@@ -213,6 +213,136 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self._labels(node.children[0]), ["第 2 次"])
                 self.assertIsNone(self.app._exception)
 
+    # -- 游標 -----------------------------------------------------------------
+
+    def _cursor_is_on_screen(self, tree) -> bool:
+        return 0 <= tree.cursor_line - tree.scroll_offset.y < tree.scrollable_content_region.height
+
+    async def test_cursor_row_stays_on_screen_when_a_reply_adds_rows_above_it(self) -> None:
+        self.server.state.doctor = doctor_view(entries=[{"kind": "k", "detail": str(n)} for n in range(40)])
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(query):
+            release.wait(5)
+            return {"doctor": self.server.state.doctor}
+
+        self.server.overrides["doctor"] = slow
+        async with self.app.run_test(size=(80, 24)) as pilot:
+            tree = await self._open(pilot)
+            doctor = tree.root.children[1]
+            tree.select_node(doctor)
+            await pilot.press("enter", "end")
+            cursor = tree.cursor_node
+            self.assertEqual(cursor.data.key, "closed")
+            release.set()
+            await self._loaded(pilot, doctor)
+            await pilot.pause()
+            self.assertIs(tree.cursor_node, cursor)
+            self.assertGreater(tree.cursor_line, 40)
+            self.assertTrue(self._cursor_is_on_screen(tree), (tree.cursor_line, tree.scroll_offset))
+
+            # 使用者自己用滾輪捲開時，不把畫面拉回游標。
+            tree.scroll_to(y=0, animate=False)
+            await pilot.pause()
+            self.assertFalse(self._cursor_is_on_screen(tree))
+            runtime = tree.root.children[0]
+            runtime.expand()
+            await self._loaded(pilot, runtime)
+            await pilot.pause()
+            self.assertEqual(tree.scroll_offset.y, 0)
+
+    async def test_replies_arriving_together_leave_the_cursor_in_its_own_section(self) -> None:
+        def leaves(prefix: str, count: int) -> Loaded:
+            return Loaded(tuple(Entry(key=f"{prefix}{n}", label=f"{prefix}{n}") for n in range(count)))
+
+        sections = tuple(Entry(key=key, label=key, load=lambda session, key=key: leaves(key, 3)) for key in "ab")
+        with patch.object(thala_browser, "SECTIONS", sections):
+            async with self.app.run_test(size=(80, 24)) as pilot:
+                tree = await self._open(pilot)
+                first, second = tree.root.children
+                for node in (first, second):
+                    node.expand()
+                    await self._loaded(pilot, node)
+                tree.select_node(second.children[1])
+                browser = self.app.screen
+                browser._loading.update((first.id, second.id))
+                browser.post_message(ThalaBrowser.NodeLoaded(first, leaves("a", 30)))
+                browser.post_message(ThalaBrowser.NodeLoaded(second, "查詢逾時"))
+                await self._until(pilot, lambda: len(second.children) == 1, "沒有更新")
+                await pilot.pause()
+                self.assertIs(tree.cursor_node, second)
+
+    # -- 查詢數 ---------------------------------------------------------------
+
+    async def test_closed_browser_stops_querying_and_all_browsers_share_the_limit(self) -> None:
+        """關閉後排隊中的查詢不再送出；重開的瀏覽器也不另有一份額度。"""
+        lock, running, peak, total = threading.Lock(), [0], [0], [0]
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def inner(session) -> Loaded:
+            with lock:
+                total[0] += 1
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            release.wait(5)
+            with lock:
+                running[0] -= 1
+            return Loaded(())
+
+        sections = tuple(Entry(key=str(n), label=str(n), load=inner) for n in range(12))
+        limit = thala_browser.MAX_QUERIES
+        with patch.object(thala_browser, "SECTIONS", sections):
+            async with self.app.run_test(size=(80, 24)) as pilot:
+                for _ in range(3):
+                    tree = await self._open(pilot)
+                    for node in tree.root.children:
+                        node.expand()
+                    await self._until(pilot, lambda: running[0] == limit, "沒有查詢")
+                    await pilot.pause(0.05)
+                    await pilot.press("escape")
+                    await pilot.pause()
+                release.set()
+                await self._until(
+                    pilot,
+                    lambda: not any(thread.name == "thala-browser" for thread in threading.enumerate()),
+                    "關閉後還有查詢執行緒",
+                )
+        self.assertEqual(peak[0], limit)
+        self.assertEqual(total[0], limit, "關閉後仍送出排隊中的查詢")
+
+    async def test_queued_queries_of_replaced_nodes_are_not_sent(self) -> None:
+        """重查上一層會換掉底下的節點；舊節點還在排隊的查詢結果用不到，不送。"""
+        release, loads = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def inner(session) -> Loaded:
+            loads.append(1)
+            release.wait(5)
+            return Loaded(())
+
+        children = tuple(Entry(key=str(n), label=str(n), load=inner) for n in range(12))
+        section = Entry(key="s", label="節", load=lambda session: Loaded(children))
+        with patch.object(thala_browser, "SECTIONS", (section,)):
+            async with self.app.run_test(size=(80, 24)) as pilot:
+                tree = await self._open(pilot)
+                node = await self._expand(pilot, tree, 0)
+                for child in node.children:
+                    child.expand()
+                await self._until(pilot, lambda: len(loads) == thala_browser.MAX_QUERIES, "沒有查詢")
+                browser = self.app.screen
+                browser._loading.add(node.id)
+                browser.post_message(ThalaBrowser.NodeLoaded(node, "查詢逾時"))
+                await self._until(pilot, lambda: len(node.children) == 1, "沒有更新")
+                release.set()
+                await self._until(
+                    pilot,
+                    lambda: not any(thread.name == "thala-browser" for thread in threading.enumerate()),
+                    "查詢沒有結束",
+                )
+        self.assertEqual(len(loads), thala_browser.MAX_QUERIES)
+
     async def test_only_a_few_queries_run_at_the_same_time(self) -> None:
         """重查一節會連帶重查底下所有展開的節點；Thala 每個 socket 只收 32 條連線，超過就直接斷線。"""
         lock, running, peak, release = threading.Lock(), [0], [0], threading.Event()
@@ -590,6 +720,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("escape")
             await pilot.pause()
             for result in (Loaded((Entry(key="late", label="遲到"),)), "遲到的失敗"):
+                browser._loading.add(node.id)  # 正在關閉時：樹已拆掉，瀏覽器還沒收到通知
                 browser.on_thala_browser_node_loaded(ThalaBrowser.NodeLoaded(node, result))
 
     async def test_quitting_during_a_query_does_not_wait_for_it(self) -> None:

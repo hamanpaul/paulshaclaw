@@ -22,6 +22,7 @@ try:
     from rich.text import Text
     from textual.app import ComposeResult
     from textual.binding import Binding
+    from textual.css.query import NoMatches
     from textual.message import Message
     from textual.screen import ModalScreen
     from textual.widgets import TextArea, Tree
@@ -32,9 +33,10 @@ except Exception:  # pragma: no cover - fallback when textual not installed
 
 #: 一次查詢（連線加上所有請求）的總期限。
 QUERY_DEADLINE_SECONDS = 5.0
-#: 同時進行的查詢數。重查一節會連帶重查底下所有展開的節點；Thala 每個 socket 只收 32 條連線，
-#: 而且每次 status 都要重讀全部快照。
+#: 同時進行的查詢數（所有瀏覽器合計，含剛關閉的）。重查一節會連帶重查底下所有展開的節點；
+#: Thala 每個 socket 只收 32 條連線，而且每次 status 都要重讀全部快照。
 MAX_QUERIES = 4
+_SLOTS = threading.BoundedSemaphore(MAX_QUERIES)
 #: claim 識別碼縮短的下限：68 欄的終端仍放得下最長的標記。
 CLAIM_MIN_WIDTH = 20
 #: 全文每次載入的字數；一次載入數 MB 會讓 UI 停住好幾秒。
@@ -155,8 +157,7 @@ if _HAS_TEXTUAL:
             super().__init__()
             self._client = client
             self._claim = claim
-            self._slots = threading.BoundedSemaphore(MAX_QUERIES)
-            self._loading: set[int] = set()
+            self._loading: set[int] = set()  # 等結果的節點；節點被換掉或瀏覽器關閉時移除，不再查詢
             self._fetched: dict[int, str] = {}  # 已載入的節點 → 取得時間
 
         def compose(self) -> ComposeResult:
@@ -171,6 +172,9 @@ if _HAS_TEXTUAL:
             for entry in (*selected, *SECTIONS):
                 self._add(tree.root, entry, {})
             tree.cursor_line = 0
+
+        def on_unmount(self) -> None:
+            self._loading.clear()
 
         def action_close(self) -> None:
             self.dismiss()
@@ -215,8 +219,11 @@ if _HAS_TEXTUAL:
             """背景執行緒：只查詢並送出 message，不碰 widget。"""
             result: Loaded | str
             try:
-                with self._slots, self._client.session(deadline_seconds=QUERY_DEADLINE_SECONDS) as session:
-                    result = load(session)
+                with _SLOTS:
+                    if node.id not in self._loading:
+                        return  # 排隊期間瀏覽器已關閉，或上層已重查
+                    with self._client.session(deadline_seconds=QUERY_DEADLINE_SECONDS) as session:
+                        result = load(session)
             except Exception as exc:  # noqa: BLE001 - 失敗只顯示在這個節點
                 result = error_text(exc)
             try:
@@ -226,12 +233,15 @@ if _HAS_TEXTUAL:
 
         def on_thala_browser_node_loaded(self, event: NodeLoaded) -> None:
             node, result = event.node, event.result
-            self._loading.discard(node.id)
+            if node.id not in self._loading:
+                return  # 查詢期間瀏覽器已關閉，或上層已重查、這個節點不在樹上了
+            self._loading.remove(node.id)
             try:
                 tree = self.query_one(ThalaTree)
-                tree.get_node_by_id(node.id)
-            except Exception:  # noqa: BLE001 - 查詢期間瀏覽器已關閉，或上層已重查、這個節點不在樹上了
+            except NoMatches:  # 正在關閉：Textual 先拆掉樹，才通知瀏覽器
                 return
+            tree.last_line  # 讓 Tree 重算行號：前一個回覆可能剛加了列，行號還是舊的
+            cursor_shown = 0 <= tree.cursor_line - tree.scroll_offset.y < tree.scrollable_content_region.height
             if node.data.more is not None:
                 self._append(node, result)
             elif isinstance(result, str):
@@ -242,6 +252,8 @@ if _HAS_TEXTUAL:
                 self._show_fetched(node, result.note)
                 self._fill(node, result.entries)
             self._show_title(tree.cursor_node)
+            if cursor_shown:  # 上方多出來的列不把游標推出畫面；使用者自己捲開時不拉回
+                tree.call_after_refresh(lambda: tree.scroll_to_line(tree.cursor_line, animate=False))
 
         # -- 樹 ---------------------------------------------------------------
 
@@ -294,6 +306,7 @@ if _HAS_TEXTUAL:
             cursor = next((path for path, item in old.items() if item is tree.cursor_node), None)
             if cursor is not None:
                 tree.select_node(node)  # 新內容裡找不到原本那一列時，游標停在這個節點
+            self._loading.difference_update(item.id for item in old.values())
             node.remove_children()
             for entry in entries:
                 self._add(node, entry, expanded, style)
