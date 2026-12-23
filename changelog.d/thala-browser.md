@@ -6,4 +6,7 @@ type: feat
   - 「待回答」、「未結案 claim」與「已結案 claim」（全部，每頁 100 件，可往前翻）；展開 claim 看所有欄位與它提到的 job，再展開 job 看完整的 `inspect` 回覆（含用量與選模紀錄）。
   - JOBS 的游標停在 claim 上時，`m` 直接開到該 claim。
 - `PSC_THALA_CONSUMER_SOCKET` 與 `THALA_HOST_ROOT` 都沒設時，若 `$XDG_RUNTIME_DIR/thala-default/consumer/monitor.sock`（同 UID 直接部署的標準位置）存在就直接使用。
-- 修正 cockpit：WORK 清單重建中途失敗時，之後的刷新會重試，不再停在舊清單。
+- JOBS 的結案群改標示「最近結案 N 件（全部：m）」，依結案時間由新到舊排列（原本依 claim 名稱）；`/manager status` 的件數用同一個名稱。
+- 修正 cockpit：
+  - 按 `j` 收合 JOBS 後不再殘留一列。
+  - WORK 清單重建中途失敗時，之後的刷新會重試，不再停在舊清單。

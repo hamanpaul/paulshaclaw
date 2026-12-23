@@ -742,7 +742,10 @@ class Stage11StateTests(unittest.TestCase):
         self.assertIn("tab 切換 WORK／JOBS focus", help_text)
         self.assertIn("WORK：↑↓ 選 pane，enter 或雙擊把選中的 pane 換到我面前", help_text)
         self.assertIn("JOBS：↑↓ 移動節點，enter/space 展開或收合該 claim", help_text)
+        self.assertIn("Thala 瀏覽器（m）：enter 展開或看全文，r 重查，esc 返回", help_text)
         self.assertIn("JOBS 以 claim 為中心", help_text)
+        # 卡片可寫寬度是 60 欄（cockpit.tcss 的 width 66 扣掉邊框與留白），超過會折成難讀的斷行。
+        self.assertEqual([line for line in help_text.splitlines() if _display_width(line) > 60], [])
 
     def test_cockpit_app_has_no_legacy_orchestration_imports(self) -> None:
         tree = ast.parse(inspect.getsource(sys.modules["paulshaclaw.cockpit.app"]))

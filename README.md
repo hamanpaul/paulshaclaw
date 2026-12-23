@@ -62,7 +62,7 @@ flowchart TB
 ### 已遷移，但本 repo 仍保留的接點
 
 - **記憶平面**：本 repo 透過相依 pin 與 shell/integration 邊界對接 `paulsha-hippo`；`psc memory` 只保留 tombstone 指引。
-- **編排（Thala M6）**：本 repo 不 import 任何編排套件；[`paulshaclaw/thala/`](./paulshaclaw/thala/) 以 monitor 協定 3 連 Thala 的唯讀 consumer socket（cockpit JOBS、Telegram `/manager status`）。`psc coordinator|deck|monitor` 只印退役訊息。
+- **編排（Thala M6）**：本 repo 不 import 任何編排套件；[`paulshaclaw/thala/`](./paulshaclaw/thala/) 以 monitor 協定 3 連 Thala 的唯讀 consumer socket（cockpit JOBS 與 `m` 瀏覽器、Telegram `/manager status`）。`psc coordinator|deck|monitor` 只印退役訊息。
 - **寫入入口已停用**：`/dispatch <task_id>`、`/manager tick` 與 cockpit `t` 只回停用訊息，不產生任何請求；送件與決策由主 agent 直接操作 Thala。
 - **服務啟動**：[`scripts/start.sh`](./scripts/start.sh) 與 `paulshaclaw` 指令不安裝、不偵測、不啟動任何編排平面服務。
 
@@ -281,8 +281,8 @@ units。新版不再管理這些 units，也**不會替你停用**：放著不�
 
 ### E. 連接 Thala monitor（唯讀 consumer，WP-C6／C7）
 
-cockpit JOBS 與 Telegram `/manager status` 透過 Thala 的**唯讀 consumer socket**（monitor 協定 3，一行
-JSON 請求／回覆）查詢；不讀 Thala 的 SQLite、不送任何寫入。
+cockpit（JOBS 與按 `m` 開的瀏覽器）與 Telegram `/manager status` 透過 Thala 的**唯讀 consumer socket**
+（monitor 協定 3，一行 JSON 請求／回覆）查詢；不讀 Thala 的 SQLite、不送任何寫入。
 
 **Thala 版本需求**：必須是支援 monitor 協定 3、且提供唯讀 consumer socket 的版本；較早的 Thala 沒有這個
 socket，cockpit JOBS 與 `/manager status` 就查不到狀態（operator shell 其餘功能不受影響）。截至 2026-12-23，
@@ -300,6 +300,7 @@ Thala 部署端設定，執行 paulshaclaw 的帳號必須加入該群組。
 | `PSC_THALA_CURSOR_PATH` | 事件 cursor 與 DB／runtime 身分的保存位置，預設 `~/.agents/state/thala-consumer/cockpit-cursor.json` |
 
 未設定或連不上時，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded，不會當掉；協定版本不符時顯示不相容。
+`m` 瀏覽器則在展開的那個節點顯示查詢失敗的原因。
 cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 身分改變時丟棄 cursor，重查 status 與 decision queue。
 因為協定 3 沒有「取目前通知序號」的查詢，重查後從 `oldest - 1` 接續並重播保留期內的事件（有些已反映在剛重查的 status 裡）；
 事件只是提示、處理端冪等，重播不改變結果——這是與規格「從目前的序號接續」的差異，細節見
@@ -314,7 +315,7 @@ cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 
 - `psc coordinator ...` / `psc deck ...` / `psc monitor ...`：已於 Thala M6 退役，只印替代做法（cockpit JOBS、`/manager status`）。
 - `psc memory ...`：印出已遷移至 `paulsha-hippo` 的指引。
 - [`scripts/start.sh`](./scripts/start.sh)：串起 bot、cost footer、dream 與 cockpit 所需的 operator shell 行為；不管理任何編排平面服務。
-- cockpit：JOBS 只列進行中的 claim 與最近結案；按 `m` 開全畫面的 Thala 瀏覽器，一棵樹、展開才查詢，按 enter 看全文、`r` 重查該節點、esc 返回。JOBS 的游標停在某個 claim 上時，會直接開到該 claim。各節：「執行環境」（`runtime_status`）、「診斷」（`doctor`，monitor 不計算的項目標示「未計算」）、「待回答」（decision queue）、「未結案 claim」、「已結案 claim」（全部，每頁 100 件）。展開 claim 可看所有欄位與它提到的 job，再展開 job 看輸入、結果、用量與選模紀錄；monitor 協定 3 不提供某個 claim 的完整 job 清單，所以只列得出回覆提到的 job。
+- cockpit：JOBS 只列未結案的 claim 與最近結案（至多 50 件，新到舊）；其餘在按 `m` 開的全畫面 Thala 瀏覽器：一棵樹、展開才查詢，按 enter 看全文、`r` 重查該節點、esc 返回。JOBS 的游標停在某個 claim 上時，會直接開到該 claim。各節：「執行環境」（`runtime_status`）、「診斷」（`doctor`，monitor 不計算的項目標示「未計算」）、「待回答」（decision queue）、「未結案 claim」、「已結案 claim」（全部，每頁 100 件）。展開 claim 可看所有欄位與它提到的 job，再展開 job 看輸入、結果、用量與選模紀錄；monitor 協定 3 不提供某個 claim 的完整 job 清單，所以只列得出回覆提到的 job。
 - Telegram：`/manager status` 查 Thala（open claim 數、待回答、需處理、執行中的 job）；`/manager tick` 與 `/dispatch <task_id>` 已停用（`/dispatch %<pane> <訊息>` 照常轉送到 tmux pane）。
 - **bot 主動告警**（掛在 listener 既有的 polling 迴圈，不另起常駐進程；只通知、不做容量治理）：
   - bro-queue 積壓超過 `PSC_BRO_QUEUE_ALERT_THRESHOLD_SECONDS`（預設 600 秒）未消化時告警（#275）。
