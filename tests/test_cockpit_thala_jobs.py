@@ -982,6 +982,55 @@ def test_blocked_claim_with_an_offered_question_counts_as_awaiting_answer_only()
     assert "待回答 1（2 題） · 需處理 1 ·" in format_status_text(view)
 
 
+#: 68 欄終端機裡 JOBS 面板的可寫寬度（JobsPanel._panel_width）。
+NARROW_PANEL = 62
+NO_LEGAL_PATH = {"no_legal_path": {"diagnostics": []}}
+
+
+def _narrow_rows(claims, queue=()):
+    view = jobs_view_from(claims, queue, now=1_035)  # 推導 35s前
+    rows = {}
+    for width, text, spec, _ in _main_rows(build_claim_nodes(view, NARROW_PANEL)):
+        assert width <= NARROW_PANEL and "推導 35s前" in text, text
+        rows[spec.key] = text
+    return rows
+
+
+@pytest.mark.parametrize("length", [12, 27, 28, 40])
+def test_narrow_panel_names_the_awaiting_answer_mark_beside_a_long_claim_name(length):
+    """thala 對受阻 claim 逾期後會另外提供 resolve_blocked 詢問：「受阻」不得把「待主 agent 回答」擠成 +2。"""
+    name = "c" * length
+    rows = _narrow_rows(
+        [_blocked("claim-ask", NO_LEGAL_PATH, derived_unix=1_000), _blocked(name, NO_LEGAL_PATH, derived_unix=1_000)],
+        [["claim-ask", {"resolve_blocked": NO_LEGAL_PATH}], [name, {"resolve_blocked": NO_LEGAL_PATH}]],
+    )
+    for text in rows.values():
+        assert f"[{MARK_AWAITING_ANSWER}]" in text and "+" not in text, text
+    if length <= 28:
+        assert name in rows[name]  # 欄寬不因標記縮短，claim 名稱完整
+
+
+@pytest.mark.parametrize("length", [12, 26, 28, 40])
+@pytest.mark.parametrize("reason", [{"retry_exhausted": "build"}, {"adversarial_review_exhausted": {"rounds": 4}}])
+def test_narrow_panel_names_the_needs_cancel_mark_beside_a_long_claim_name(reason, length):
+    name = "c" * length
+    rows = _narrow_rows(
+        [
+            _blocked("claim-cancel", reason, derived_unix=1_000),
+            _blocked("claim-busy", reason, derived_unix=1_000, running_jobs=[{"job": "job-1", "attempt": 1}]),
+            claim_status(name, derived_unix=1_000),
+        ]
+    )
+    assert f"[{MARK_NEEDS_CANCEL}] 推導" in rows["claim-cancel"]
+    assert f"[{MARK_NEEDS_CANCEL}] +1 推導" in rows["claim-busy"] or f"[{MARK_NEEDS_CANCEL}] [{MARK_RUNNING}]" in rows["claim-busy"]
+
+
+def test_blocked_mark_stays_when_the_question_is_about_something_else():
+    view = jobs_view_from([_blocked("claim-ask", NO_LEGAL_PATH)], [["claim-ask", {"approve_child_claim": "child-a"}]])
+    text = "".join(part for part, _ in build_claim_nodes(view, 120)[0].segments)
+    assert f"[{MARK_AWAITING_ANSWER}] [受阻] " in text
+
+
 def test_needs_cancel_claim_is_still_counted_when_it_also_has_another_question():
     view = jobs_view_from(
         [_blocked("claim-both", {"adversarial_review_exhausted": {"rounds": 4}})],

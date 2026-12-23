@@ -7,9 +7,9 @@
 - 每個 claim 顯示推導時間（freshness）；已結案的 claim 沉底、預設收合。
 
 主列寬度預算（不變式：主列含 Tree 展開箭頭不超過給定寬度）：
-glyph → claim 欄（全批同寬以對齊）→ freshness（優先保留）→ 標記（放不下的收成
-「+N」）→ project／branch／issue（從尾端丟）。葉節點補兩格與展開箭頭同寬，
-所以有無子節點的主列 glyph 與 claim 欄都在同一欄起點。
+glyph → claim 欄（全批同寬以對齊；必要時縮短，讓需要處理的 claim 放得下第一個標記）→
+freshness（優先保留）→ 標記（放不下的收成「+N」）→ project／branch／issue（從尾端丟）。
+葉節點補兩格與展開箭頭同寬，所以有無子節點的主列 glyph 與 claim 欄都在同一欄起點。
 """
 from __future__ import annotations
 
@@ -148,13 +148,29 @@ def _truncate(text: str, width: int) -> str:
     return _ellipsize_middle(text, width) if width >= 3 else text[:width]
 
 
+def _row_marks(claim: ClaimView) -> list[str]:
+    """主列要顯示的標記。thala 已為受阻原因提供詢問時只留「待主 agent 回答」，「受阻」不重複佔寬度。"""
+    marks = list(claim.marks)
+    if claim.closed:
+        marks.insert(0, claim.closure_label)
+    elif MARK_BLOCKED in marks and "resolve_blocked" in claim.questions:
+        marks.remove(MARK_BLOCKED)
+    return marks
+
+
+def _lead_mark_width(claim: ClaimView) -> int:
+    """需要處理的 claim：第一個標記（後面還有時加「+N」）的寬度；其他 claim 為 0。"""
+    if not claim.needs_attention:
+        return 0
+    first, *others = _row_marks(claim)
+    return _display_width(f"[{first}] " + (f"+{len(others)} " if others else ""))
+
+
 def _main_row_segments(
     claim: ClaimView, claim_col: int, rest_width: int
 ) -> tuple[tuple[str, str], ...]:
     """主列（不含展開箭頭／補齊空白）的片段；總顯示寬度不超過 ``rest_width``。"""
-    marks = list(claim.marks)
-    if claim.closed:
-        marks.insert(0, claim.closure_label)
+    marks = _row_marks(claim)
     avail = rest_width - _display_width(_GLYPH)
     claim_text = _pad_display(_ellipsize_middle(claim.claim, claim_col), claim_col) + " "
     if _display_width(claim_text) > avail:
@@ -207,13 +223,17 @@ def _claim_spec(claim: ClaimView, claim_col: int, width: int, depth: int = 1) ->
 
 
 def _claim_column(claims: tuple[ClaimView, ...], width: int) -> int:
-    """全批共用的 claim 欄寬：寬面板放得下全名；窄面板先讓出 freshness 的位置。"""
+    """全批共用的 claim 欄寬：寬面板放得下全名；窄面板先讓出 freshness 的位置，
+    再讓需要處理的 claim 放得下第一個標記（欄寬會低於下限時不讓）。"""
     if not claims:
         return _CLAIM_COL_MIN
     natural = max(_display_width(claim.claim) for claim in claims)
     fresh = max(_display_width(claim.freshness) for claim in claims)
     rest = width - _ARROW_WIDTH - _display_width(_GLYPH) - 1
     column = min(natural, max(_CLAIM_COL_MIN, rest // 2))
+    with_lead_mark = rest - fresh - max(_lead_mark_width(claim) for claim in claims)
+    if with_lead_mark >= _CLAIM_COL_MIN:
+        column = min(column, with_lead_mark)
     return max(min(column, rest - fresh), min(natural, _CLAIM_MIN_WHEN_TIGHT))
 
 
