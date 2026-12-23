@@ -170,7 +170,7 @@ def test_full_text_breaks_escaped_newlines_so_long_strings_stay_readable() -> No
 
 
 def test_sections_are_lazy() -> None:
-    assert [entry.label for entry in SECTIONS] == ["執行環境", "診斷"]
+    assert [entry.label for entry in SECTIONS] == ["執行環境", "診斷", "待回答", "未結案 claim", "已結案 claim"]
     assert all(entry.load is not None and not entry.children for entry in SECTIONS)
 
 

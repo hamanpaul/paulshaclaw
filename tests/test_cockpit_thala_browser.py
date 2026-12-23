@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -20,7 +21,15 @@ from paulshaclaw.cockpit.thala_browser import ThalaBrowser
 from paulshaclaw.cockpit.thala_entries import Entry, Loaded
 from paulshaclaw.thala.monitor import ThalaMonitorClient
 from test_cockpit_jobs_ux import make_app
-from thala_fake_monitor import FakeMonitorServer, FakeMonitorState, doctor_view, runtime_view
+from thala_fake_monitor import (
+    FakeMonitorServer,
+    FakeMonitorState,
+    claim_status,
+    closure_view,
+    doctor_view,
+    job_inspect,
+    runtime_view,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -68,12 +77,22 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def _expand(self, pilot, tree, index: int):
         """游標移到第 ``index`` 節按 enter，等查詢結束。"""
-        node = tree.root.children[index]
+        return await self._enter(pilot, tree, tree.root.children[index])
+
+    async def _enter(self, pilot, tree, node):
+        """游標移到 ``node`` 按 enter，等查詢結束。"""
         tree.select_node(node)
         await pilot.press("enter")
+        await self._loaded(pilot, node)
+        return node
+
+    async def _loaded(self, pilot, node) -> None:
         await self._until(pilot, lambda: node.children and node.id not in self.app.screen._loading, "查詢沒有結束")
         await pilot.pause()
-        return node
+
+    @staticmethod
+    def _child(node, key: str):
+        return next(child for child in node.children if child.data.key == key)
 
     @staticmethod
     def _labels(node) -> list[str]:
@@ -88,7 +107,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_is_queried_until_a_section_is_expanded(self) -> None:
         async with self.app.run_test(size=(80, 24)) as pilot:
             tree = await self._open(pilot)
-            self.assertEqual(self._labels(tree.root), ["執行環境", "診斷"])
+            self.assertEqual(self._labels(tree.root), ["執行環境", "診斷", "待回答", "未結案 claim", "已結案 claim"])
             self.assertEqual(self.server.queries(), [])
 
             runtime = await self._expand(pilot, tree, 0)
@@ -192,6 +211,182 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(self._labels(node.children[0]), ["第 2 次"])
                 self.assertIsNone(self.app._exception)
+
+    async def test_only_a_few_queries_run_at_the_same_time(self) -> None:
+        """重查一節會連帶重查底下所有展開的節點；Thala 每個 socket 只收 32 條連線，超過就直接斷線。"""
+        lock, running, peak, release = threading.Lock(), [0], [0], threading.Event()
+
+        def inner(session) -> Loaded:
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            release.wait(0.05)
+            with lock:
+                running[0] -= 1
+            return Loaded((Entry(key="leaf", label="完成"),))
+
+        section = Entry(
+            key="s",
+            label="節",
+            load=lambda session: Loaded(tuple(Entry(str(n), str(n), load=inner, expand=True) for n in range(12))),
+        )
+        with patch.object(thala_browser, "SECTIONS", (section,)):
+            async with self.app.run_test(size=(80, 24)) as pilot:
+                tree = await self._open(pilot)
+                node = await self._expand(pilot, tree, 0)
+                await self._until(
+                    pilot, lambda: all(self._labels(child) == ["完成"] for child in node.children), "沒有全部載入"
+                )
+        self.assertEqual(peak[0], thala_browser.MAX_QUERIES)
+
+    # -- claim 與 job -----------------------------------------------------------
+
+    def _use(self, **state) -> None:
+        self.server.state.__dict__.update(state)
+
+    async def test_open_claim_unfolds_down_to_the_whole_job_output(self) -> None:
+        detail = job_inspect("claim-a", "job-1", 1, stage="build", persona="builder", harness="codex", model="m-1")
+        output = "很長的輸出。" * 30_000
+        detail["results"] = [{"outcome": {"completed": {"payload": output}}}]
+        detail["usage"] = {"input_tokens": 1_000}
+        detail["trace"] = {"selected": None, "skipped": []}
+        self._use(
+            claims=[claim_status("claim-a", repo="owner/repo-a", running_jobs=[{"job": "job-1", "attempt": 1}])],
+            jobs={("claim-a", "job-1", 1): detail},
+        )
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 3)
+            self.assertRegex(str(section.label), r"^未結案 claim  1 件（Core 計數 2） · 取得 ")
+            (claim,) = section.children
+            self.assertRegex(str(claim.label), r"^claim-a  \[執行中\] repo-a · 推導 \w+前$")
+            await self._enter(pilot, tree, claim)
+            self.assertRegex(str(claim.label), r"^claim-a  \[執行中\] repo-a · 推導 \w+前 · 取得 ")
+            jobs = self._child(claim, "jobs")
+            self.assertTrue(jobs.is_expanded)
+            job = await self._enter(pilot, tree, jobs.children[0])
+            self.assertIn("build · builder · codex/m-1 · launched", str(job.label))
+            self.assertEqual(
+                [child.data.key for child in job.children if child.data.key in ("results", "usage", "trace")],
+                ["results", "usage", "trace"],
+            )
+            results = self._child(job, "results")
+            results.expand()
+            await pilot.pause()
+            tree.select_node(results.children[0])
+            await pilot.press("enter")
+            await pilot.pause()
+            viewer = self.app.screen
+            self.assertIn(output, viewer._text)
+
+    async def test_title_shows_when_the_data_under_the_cursor_was_fetched(self) -> None:
+        """列上的取得時間在窄面板會被截掉，標題一定看得到。"""
+        self._use(claims=[claim_status("claim-a", repo="owner/" + "r" * 80)])
+        async with self.app.run_test(size=(68, 24)) as pilot:
+            tree = await self._open(pilot)
+            self.assertEqual(tree.border_title, "Thala")
+            times = iter(("10:00:00", "11:00:00"))
+            strftime = time.strftime
+
+            def clock(form, *args):
+                return next(times) if form == "%H:%M:%S" else strftime(form, *args)
+
+            with patch.object(thala_browser.time, "strftime", clock):
+                section = await self._expand(pilot, tree, 3)
+                self.assertEqual(tree.border_title, "Thala · 取得 10:00:00 · 未結案 claim")
+                await self._enter(pilot, tree, section.children[0])
+            self.assertEqual(tree.border_title, "Thala · 取得 11:00:00 · claim-a")
+            self.assertNotIn("11:00:00", "\n".join(self._screen_lines(tree)))
+            await pilot.press("down")  # 欄位列：看它所屬的那次查詢
+            await pilot.pause()
+            self.assertEqual(tree.border_title, "Thala · 取得 11:00:00 · claim-a")
+            tree.select_node(section)
+            await pilot.pause()
+            self.assertEqual(tree.border_title, "Thala · 取得 10:00:00 · 未結案 claim")
+            await pilot.press("home")
+            await pilot.pause()
+            self.assertEqual(tree.border_title, "Thala")
+
+            # 重查失敗：舊內容已換成錯誤，標題不能還寫著舊的取得時間。
+            self.server.overrides["status"] = lambda query: "eof"
+            tree.select_node(section)
+            await pilot.press("r")
+            await self._until(pilot, lambda: len(section.children) == 1 and not self.app.screen._loading, "沒有重查")
+            self.assertIn("⚠", self._labels(section)[0])
+            self.assertEqual(tree.border_title, "Thala")
+
+    async def test_failed_claim_query_keeps_what_the_list_already_showed(self) -> None:
+        self._use(claims=[claim_status("claim-a", repo="owner/repo-a")])
+        self.server.overrides["next_step"] = lambda query: {
+            "error": {"view_unavailable": {"claim": "claim-a", "reason": "欄位 x 無法解析"}}
+        }
+        async with self.app.run_test(size=(120, 40)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 3)
+            claim = await self._enter(pilot, tree, section.children[0])
+            self.assertIn("repo-a", str(claim.label))
+            self.assertIn("欄位 x 無法解析", self._labels(claim)[0])
+
+    # -- 分頁 -----------------------------------------------------------------
+
+    async def test_older_closed_claims_are_appended_page_by_page(self) -> None:
+        self._use(closures=[closure_view(f"claim-{seq:03d}", seq) for seq in range(250)])
+        async with self.app.run_test(size=(80, 24)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 4)
+            self.assertIn("已載入 100 件，還有更早的", str(section.label))
+            # 已展開的 claim 不受後續載入影響。
+            self._use(claims=[claim_status("claim-249", closure={"done": {}})])
+            first = await self._enter(pilot, tree, section.children[0])
+
+            await pilot.press("end", "enter")
+            await self._until(pilot, lambda: len(section.children) == 201, "沒有載入第二頁")
+            await pilot.pause()
+            self.assertIs(section.children[0], first)
+            self.assertTrue(first.is_expanded)
+            self.assertEqual(tree.cursor_node.data.key, "claim-149", "游標停在新載入的第一筆")
+
+            await pilot.press("end")
+            await pilot.press("enter", "enter", "r")  # 載入中重複按不會多載入一頁
+            await self._until(pilot, lambda: len(section.children) == 250, "沒有載入最後一頁")
+            await pilot.pause()
+            self.assertEqual(
+                [child.data.key for child in section.children], [f"claim-{seq:03d}" for seq in reversed(range(250))]
+            )
+            self.assertIn("共 250 件", str(section.label))
+            self.assertEqual(len(self.server.queries("recent_closures")), 3)
+
+    async def test_failed_older_page_keeps_the_loaded_ones_and_can_be_retried(self) -> None:
+        self._use(closures=[closure_view(f"claim-{seq:03d}", seq) for seq in range(150)])
+        async with self.app.run_test(size=(80, 24)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 4)
+            self.server.overrides["recent_closures"] = lambda query: "eof"
+            await pilot.press("end")
+            older = tree.cursor_node
+            for key in ("enter", "r"):
+                await pilot.press(key)
+                await self._until(pilot, lambda: not self.app.screen._loading, "查詢沒有結束")
+                await pilot.pause()
+                self.assertIn("⚠ degraded", str(older.label))
+                self.assertEqual(len(section.children), 101)
+            self.server.overrides.clear()
+            await pilot.press("enter")
+            await self._until(pilot, lambda: len(section.children) == 150, "沒有重試")
+
+    async def test_older_page_arriving_after_a_reload_is_dropped(self) -> None:
+        self._use(closures=[closure_view(f"claim-{seq:03d}", seq) for seq in range(150)])
+        async with self.app.run_test(size=(80, 24)) as pilot:
+            tree = await self._open(pilot)
+            section = await self._expand(pilot, tree, 4)
+            stale = section.children[-1]
+            tree.select_node(section)
+            await pilot.press("r")
+            await self._until(pilot, lambda: section.children[-1] is not stale, "沒有重查")
+            self.app.screen.post_message(ThalaBrowser.NodeLoaded(stale, Loaded((Entry(key="late", label="遲到"),))))
+            await pilot.pause()
+            self.assertEqual(len(section.children), 101)
+            self.assertIsNone(self.app._exception)
 
     # -- 標籤 -----------------------------------------------------------------
 
@@ -297,6 +492,15 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(max(map(len, area.text.split("\n"))), 2 * thala_browser.TEXT_LINE_LIMIT)
 
     # -- 結束 -----------------------------------------------------------------
+
+    async def test_result_arriving_after_the_browser_closed_is_ignored(self) -> None:
+        async with self.app.run_test(size=(80, 24)) as pilot:
+            tree = await self._open(pilot)
+            browser, node = self.app.screen, tree.root.children[0]
+            await pilot.press("escape")
+            await pilot.pause()
+            for result in (Loaded((Entry(key="late", label="遲到"),)), "遲到的失敗"):
+                browser.on_thala_browser_node_loaded(ThalaBrowser.NodeLoaded(node, result))
 
     async def test_quitting_during_a_query_does_not_wait_for_it(self) -> None:
         self.server.overrides["runtime_status"] = lambda query: "hang"

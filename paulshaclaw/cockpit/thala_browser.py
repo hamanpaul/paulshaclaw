@@ -13,10 +13,8 @@ import time
 from typing import Callable
 
 from paulshaclaw.thala.monitor import MonitorSession, ThalaMonitorClient
-from paulshaclaw.thala.poller import view_for_error
-from paulshaclaw.thala.view import describe_state
 
-from .thala_entries import SECTIONS, Entry, Loaded, clean_line, clean_text
+from .thala_entries import SECTIONS, Entry, Loaded, clean_line, clean_text, error_text
 
 try:
     from rich.text import Text
@@ -32,6 +30,9 @@ except Exception:  # pragma: no cover - fallback when textual not installed
 
 #: 一次查詢（連線加上所有請求）的總期限。
 QUERY_DEADLINE_SECONDS = 5.0
+#: 同時進行的查詢數。重查一節會連帶重查底下所有展開的節點；Thala 每個 socket 只收 32 條連線，
+#: 而且每次 status 都要重讀全部快照。
+MAX_QUERIES = 4
 #: 全文每次載入的字數；一次載入數 MB 會讓 UI 停住好幾秒。
 TEXT_CHUNK = 256 * 1024
 #: TextArea 每次重畫都要處理整個實體行，單行十幾萬字時每按一鍵要等近一秒，所以過長的行先折開。
@@ -141,8 +142,9 @@ if _HAS_TEXTUAL:
         def __init__(self, client: ThalaMonitorClient) -> None:
             super().__init__()
             self._client = client
+            self._slots = threading.BoundedSemaphore(MAX_QUERIES)
             self._loading: set[int] = set()
-            self._loaded: set[int] = set()
+            self._fetched: dict[int, str] = {}  # 已載入的節點 → 取得時間
 
         def compose(self) -> ComposeResult:
             tree = ThalaTree()
@@ -167,38 +169,42 @@ if _HAS_TEXTUAL:
 
         def on_tree_node_expanded(self, event: Tree.NodeExpanded) -> None:
             entry = event.node.data
-            if entry is not None and entry.load is not None and event.node.id not in self._loaded:
+            if entry is not None and entry.load is not None and event.node.id not in self._fetched:
                 self._fetch(event.node)
 
         def action_reload(self) -> None:
             """重查游標所在的節點；欄位本身不能單獨查詢，往上找到查得到的那一層。"""
             node = self.query_one(ThalaTree).cursor_node
-            while node is not None and (node.data is None or node.data.load is None):
+            while node is not None and (node.data is None or (node.data.load or node.data.more) is None):
                 node = node.parent
             if node is not None:
                 self._fetch(node)
-                node.expand()
+                if node.allow_expand:
+                    node.expand()
 
         def _fetch(self, node) -> None:
             if node.id in self._loading:
                 return
             self._loading.add(node.id)
-            if node.children:
-                node.set_label(_label(node.data.label, "重查中…"))  # 新結果到之前保留舊內容
+            entry = node.data
+            if entry.more is not None:
+                node.set_label(_label(entry.label, "載入中…"))
+            elif node.children:
+                node.set_label(_label(entry.label, "重查中…"))  # 新結果到之前保留舊內容
             else:
                 node.add_leaf(_label("載入中…", style=_NOTE_STYLE))
             threading.Thread(
-                target=self._query, args=(node, node.data.load), name="thala-browser", daemon=True
+                target=self._query, args=(node, entry.load or entry.more), name="thala-browser", daemon=True
             ).start()
 
         def _query(self, node, load: Callable[[MonitorSession], Loaded]) -> None:
             """背景執行緒：只查詢並送出 message，不碰 widget。"""
             result: Loaded | str
             try:
-                with self._client.session(deadline_seconds=QUERY_DEADLINE_SECONDS) as session:
+                with self._slots, self._client.session(deadline_seconds=QUERY_DEADLINE_SECONDS) as session:
                     result = load(session)
             except Exception as exc:  # noqa: BLE001 - 失敗只顯示在這個節點
-                result = describe_state(view_for_error(exc))
+                result = error_text(exc)
             try:
                 self.post_message(self.NodeLoaded(node, result))
             except Exception:  # noqa: BLE001 - 查詢期間瀏覽器或 app 已關閉，沒有畫面可更新
@@ -208,20 +214,52 @@ if _HAS_TEXTUAL:
             node, result = event.node, event.result
             self._loading.discard(node.id)
             try:
-                self.query_one(ThalaTree).get_node_by_id(node.id)
-            except Exception:  # noqa: BLE001 - 查詢期間上層已重查，這個節點不在樹上了
+                tree = self.query_one(ThalaTree)
+                tree.get_node_by_id(node.id)
+            except Exception:  # noqa: BLE001 - 查詢期間瀏覽器已關閉，或上層已重查、這個節點不在樹上了
                 return
-            if isinstance(result, str):
-                self._loaded.discard(node.id)  # 收合再展開也會重試
-                node.set_label(_label(node.data.label))
+            if node.data.more is not None:
+                self._append(node, result)
+            elif isinstance(result, str):
+                self._fetched.pop(node.id, None)  # 收合再展開也會重試
+                node.set_label(_label(node.data.label, node.data.note))
                 self._fill(node, (Entry(key="", label=f"⚠ {result}（r 重查）", text=lambda: result),), _ERROR_STYLE)
-                return
-            self._loaded.add(node.id)
-            fetched = f"取得 {time.strftime('%H:%M:%S')}"
-            node.set_label(_label(node.data.label, f"{result.note} · {fetched}" if result.note else fetched))
-            self._fill(node, result.entries)
+            else:
+                self._show_fetched(node, result.note)
+                self._fill(node, result.entries)
+            self._show_title(tree.cursor_node)
 
         # -- 樹 ---------------------------------------------------------------
+
+        def _show_fetched(self, node, note: str) -> None:
+            fetched = self._fetched[node.id] = f"取得 {time.strftime('%H:%M:%S')}"
+            node.set_label(_label(node.data.label, f"{note} · {fetched}" if note else fetched))
+
+        def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
+            self._show_title(event.node)
+
+        def _show_title(self, node) -> None:
+            """標題顯示游標所在內容的取得時間；窄面板上，列尾的取得時間會被截掉。"""
+            while node is not None and node.id not in self._fetched:
+                node = node.parent
+            source = "" if node is None else f" · {self._fetched[node.id]} · {clean_line(node.data.label)}"
+            self.query_one(ThalaTree).border_title = Text(f"Thala{source}")
+
+        def _append(self, node, result: Loaded | str) -> None:
+            """「載入更早」的結果接在同一層，取代 ``node`` 這一列；失敗時留著這一列供重試。"""
+            if isinstance(result, str):
+                node.set_label(_label(node.data.label, f"⚠ {result}（enter 重試）", _ERROR_STYLE))
+                return
+            tree, parent = self.query_one(ThalaTree), node.parent
+            at_cursor = tree.cursor_node is node
+            first = len(parent.children) - 1
+            node.remove()
+            for entry in result.entries:
+                self._add(parent, entry, {})
+            self._show_fetched(parent, result.note)
+            if at_cursor:
+                tree.last_line  # 讓 Tree 重算行號，同 _fill
+                tree.select_node(parent.children[first] if first < len(parent.children) else parent)
 
         def _add(self, parent, entry: Entry, expanded: dict[tuple[str, ...], bool], style: str = "") -> None:
             label = _label(entry.label, entry.note, style)
@@ -265,9 +303,13 @@ if _HAS_TEXTUAL:
             return tuple(reversed(keys))
 
         def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
-            node = event.node
-            if not node.allow_expand and node.data is not None and node.data.text is not None:
-                self.app.push_screen(TextViewer(node.data.label, node.data.text()))
+            node, entry = event.node, event.node.data
+            if node.allow_expand or entry is None:
+                return
+            if entry.more is not None:
+                self._fetch(node)
+            elif entry.text is not None:
+                self.app.push_screen(TextViewer(entry.label, entry.text()))
 
 else:  # pragma: no cover - fallback when textual not installed
     from .help import ModalScreen

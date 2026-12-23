@@ -428,4 +428,7 @@ def load_closed_claims(session: MonitorSession, before: tuple[int, int] | None =
 SECTIONS = (
     Entry(key="runtime_status", label="執行環境", load=load_runtime),
     Entry(key="doctor", label="診斷", load=load_doctor),
+    Entry(key="decision_queue", label="待回答", load=load_questions),
+    Entry(key="open", label="未結案 claim", load=load_open_claims),
+    Entry(key="closed", label="已結案 claim", load=load_closed_claims),
 )
