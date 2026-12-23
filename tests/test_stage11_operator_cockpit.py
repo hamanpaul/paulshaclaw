@@ -52,9 +52,9 @@ def _flatten_node_text(node) -> str:
 def _flatten_nodes(nodes) -> str:
     return "\n".join(_flatten_node_text(node) for node in nodes)
 from paulshaclaw.cockpit.help import HelpModal
-from paulshaclaw.cockpit.manager_panel import ManagerModal
 from paulshaclaw.cockpit.models import JobSummary, PaneRecord, SlotAnchor
 from paulshaclaw.cockpit.store import CockpitState, choose_startup_slot
+from paulshaclaw.cockpit.thala_browser import ThalaBrowser
 from paulshaclaw.cockpit.tmux import (
     TmuxClient,
     _process_maps,
@@ -759,22 +759,19 @@ class Stage11StateTests(unittest.TestCase):
         self.assertFalse(any(name.startswith(legacy_plane) for name in imported))
         self.assertIn("paulshaclaw.thala.poller", imported)
 
-    def test_action_manager_panel_pushes_thala_status_from_poller_cache(self) -> None:
-        view = jobs_view_from(
-            [claim_status("claim-a", running_jobs=[{"job": "job-1", "attempt": 1}])],
-            runtime=runtime_view(open_claims=1),
-        )
-        app = self._minimal_app(jobs_poller=StaticJobsPoller(view))
-        self._install_mutable_screen(app, None)
+    def test_action_thala_browser_opens_one_browser_and_not_over_another_modal(self) -> None:
+        app = self._minimal_app()
+        holder = self._install_mutable_screen(app, None)
         pushed: list[object] = []
         app.push_screen = pushed.append
 
-        app.action_manager_panel()
+        app.action_thala_browser()
+        self.assertEqual([type(screen) for screen in pushed], [ThalaBrowser])
 
+        for modal in (pushed[0], HelpModal([])):
+            holder["screen"] = modal
+            app.action_thala_browser()
         self.assertEqual(len(pushed), 1)
-        self.assertIsInstance(pushed[0], ManagerModal)
-        self.assertIn("thala status", pushed[0].status_text)
-        self.assertIn("claim-a", pushed[0].status_text)
 
     def test_action_manager_tick_is_disabled_and_starts_nothing(self) -> None:
         app = self._minimal_app()
@@ -791,18 +788,16 @@ class Stage11StateTests(unittest.TestCase):
         app.notify.assert_called_once()
         self.assertIn("manager tick 已停用", app.notify.call_args.args[0])
 
-    def test_refresh_tick_updates_manager_panel_when_open(self) -> None:
+    def test_refresh_tick_reloads_panes_and_jobs(self) -> None:
         app = self._minimal_app()
         with (
             patch.object(app, "_reconcile_state") as reconcile,
             patch.object(app, "_refresh_jobs_panel") as refresh_jobs,
-            patch.object(app, "_refresh_manager_panel") as refresh,
         ):
             app._on_refresh_tick()
 
         reconcile.assert_called_once_with()
         refresh_jobs.assert_called_once_with()
-        refresh.assert_called_once_with()
 
     def test_refresh_widgets_renders_thala_claims_in_jobs_panel(self) -> None:
         view = jobs_view_from(
@@ -1207,7 +1202,7 @@ class Stage11AppTests(unittest.IsolatedAsyncioTestCase):
 
         exit_mock.assert_not_called()
 
-    async def test_manager_modal_blocks_background_bindings(self) -> None:
+    async def test_thala_browser_blocks_background_bindings(self) -> None:
         actions = FakeLayoutActionService()
         poller = StaticJobsPoller(jobs_view_from([claim_status("claim-a")]))
         app = CockpitApp.from_snapshot(
@@ -1223,14 +1218,15 @@ class Stage11AppTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(app, "exit") as exit_mock:
             async with app.run_test() as pilot:
+                app.notify = Mock()
                 await pilot.press("m")
-                self.assertIsInstance(app.screen, ManagerModal)
-                await pilot.press("c")
-                await pilot.press("enter")
-                await pilot.press("t")
-                await pilot.press("q")
-                await pilot.press("ctrl+q")
-                self.assertIsInstance(app.screen, ManagerModal)
+                browser = app.screen
+                self.assertIsInstance(browser, ThalaBrowser)
+                for key in ("j", "t", "c", "question_mark", "m", "enter", "q", "ctrl+q"):
+                    await pilot.press(key)
+                    self.assertIs(app.screen, browser, key)
+                app.notify.assert_not_called()
+                self.assertFalse(app._jobs_collapsed)
 
         self.assertEqual(actions.focused, [])
         self.assertEqual(actions.swaps, [])

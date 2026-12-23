@@ -20,8 +20,8 @@ except Exception:  # pragma: no cover - textual 未安裝時整檔跳過
 from paulshaclaw.cockpit.app import CockpitApp
 from paulshaclaw.cockpit.actions import LayoutActionService
 from paulshaclaw.cockpit.help import HelpModal
-from paulshaclaw.cockpit.manager_panel import ManagerModal
 from paulshaclaw.cockpit.models import PaneRecord
+from paulshaclaw.cockpit.thala_browser import ThalaBrowser
 from thala_fake_monitor import StaticJobsPoller, claim_status, jobs_view_from
 
 
@@ -249,43 +249,10 @@ class JobsScrollingTests(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
-class StatusCardLiteralTextTests(unittest.IsolatedAsyncioTestCase):
-    """`m` 狀態卡原樣顯示 thala 文字：方括號不是 rich markup（終審 #5）。"""
-
-    async def _open_card(self, pilot, app) -> str:
-        await pilot.press("m")
-        await pilot.pause()
-        return self._card_text(app)
-
-    @staticmethod
-    def _card_text(app) -> str:
-        return str(app.screen.query_one("#manager-modal").renderable)
-
-    async def test_view_stale_mark_is_visible_on_the_card(self) -> None:
-        app = make_app(jobs_view=jobs_view_from([claim_status("claim-stale", view_stale=True)]))
-        async with app.run_test(size=(100, 40)) as pilot:
-            text = await self._open_card(pilot, app)
-            self.assertIn("- claim-stale [view 落後] ", text)
-
-    async def test_bracketed_reason_neither_disappears_nor_crashes(self) -> None:
-        def view(reason: str):
-            return jobs_view_from([claim_status("claim-a", rendered={"actions": [reason]})])
-
-        app = make_app(jobs_view=view("等待 [review] 完成 [/x]"))
-        async with app.run_test(size=(100, 40)) as pilot:
-            text = await self._open_card(pilot, app)
-            self.assertIn("↳ 等待 [review] 完成 [/x]", text)
-            # 開著時更新內容（update 路徑）同樣原樣顯示。
-            app.jobs_poller.view = view("改成 [build] 失敗 [/y]")
-            app._refresh_manager_panel()
-            self.assertIn("↳ 改成 [build] 失敗 [/y]", self._card_text(app))
-
-
-@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class RefreshTickUnderModalTests(unittest.IsolatedAsyncioTestCase):
     """`m`／`?` 開著時遇到週期刷新：cockpit 不得結束，主畫面照常更新（終審 #6）。"""
 
-    MODALS = (("m", ManagerModal), ("question_mark", HelpModal))
+    MODALS = (("m", ThalaBrowser), ("question_mark", HelpModal))
 
     async def test_refresh_timer_does_not_end_the_app_while_a_modal_is_open(self) -> None:
         for key, modal in self.MODALS:
@@ -296,24 +263,59 @@ class RefreshTickUnderModalTests(unittest.IsolatedAsyncioTestCase):
                         await pilot.press(key)
                         await pilot.pause()
                         self.assertIsInstance(app.screen, modal)
-                        with patch.object(app, "_refresh_manager_panel") as refresh_card:
+                        with patch.object(app, "_refresh_banner") as refresh_banner:
                             await pilot.pause(0.3)
                         self.assertTrue(app.is_running)
                         self.assertIsNone(app._exception)
                         self.assertIsInstance(app.screen, modal)
-                        # JOBS 之後的狀態卡刷新也有執行到。
-                        self.assertGreaterEqual(refresh_card.call_count, 1)
+                        # 週期刷新確實有跑到主畫面的最後一步（JOBS 之後的 banner）。
+                        self.assertGreaterEqual(refresh_banner.call_count, 1)
 
-    async def test_jobs_failure_does_not_skip_the_card_or_end_the_app(self) -> None:
+    async def test_jobs_failure_does_not_end_the_app(self) -> None:
         app = make_app(jobs_view=_ready_group_status(2))
+        with patch("paulshaclaw.cockpit.app.REFRESH_INTERVAL_SECONDS", 0.05):
+            async with app.run_test(size=(100, 40)) as pilot:
+                await pilot.pause()
+                with patch.object(app, "_refresh_jobs_panel", side_effect=RuntimeError("boom")) as refresh:
+                    await pilot.pause(0.3)
+                self.assertGreaterEqual(refresh.call_count, 2)
+                self.assertTrue(app.is_running)
+                self.assertIsNone(app._exception)
+
+    async def test_failed_work_list_rebuild_is_retried_on_the_next_refresh(self) -> None:
+        """重建清單中途失敗時不得記成「已更新」，否則內容沒再變之前都停在舊清單。"""
+        panes = [*DEFAULT_PANES]
+        app = make_app(jobs_view=_ready_group_status(2))
+        app.pane_loader = lambda *, cockpit_pane_id: tuple(panes)
         async with app.run_test(size=(100, 40)) as pilot:
             await pilot.pause()
-            with (
-                patch.object(app, "_refresh_jobs_panel", side_effect=RuntimeError("boom")),
-                patch.object(app, "_refresh_manager_panel") as refresh_card,
-            ):
+            work = app.query_one("#work-list")
+            panes[-1] = pane_record("%9", title="new", top=38, height=12)
+            with patch.object(app, "_main_widget", side_effect=LookupError("boom")):
                 app._on_refresh_tick()
-            refresh_card.assert_called_once_with()
+            app._on_refresh_tick()
+            await pilot.pause()
+            self.assertEqual([item.pane_id for item in work.children], ["%1", "%2", "%9"])
+
+    async def test_closing_a_modal_refreshes_the_main_screen_at_once(self) -> None:
+        """開著的期間 pane 有變化：一關閉就看到，不等下一次週期刷新。"""
+        for key, modal in self.MODALS:
+            with self.subTest(modal=modal.__name__):
+                panes = [*DEFAULT_PANES]
+                app = make_app(jobs_view=_ready_group_status(2))
+                app.pane_loader = lambda *, cockpit_pane_id: tuple(panes)
+                async with app.run_test(size=(100, 40)) as pilot:
+                    await pilot.pause()
+                    work = app.query_one("#work-list")
+                    await pilot.press(key)
+                    await pilot.pause()
+                    panes[-1] = pane_record("%9", title="new", top=38, height=12)
+                    app.jobs_poller.view = _ready_group_status(5)
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    self.assertNotIsInstance(app.screen, modal)
+                    self.assertEqual([item.pane_id for item in work.children], ["%1", "%2", "%9"])
+                    self.assertEqual(str(app.query_one("#global-jobs").border_title), "JOBS · 5 open")
 
     async def test_main_screen_keeps_updating_under_a_modal(self) -> None:
         """刷新時 modal 開著：WORK 與 JOBS 仍寫到主畫面，關閉後不會停在舊清單。"""
@@ -346,7 +348,7 @@ class RefreshTickUnderModalTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
 class FreshnessAtRenderTimeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_ages_keep_growing_between_polls_in_the_tree_and_on_the_card(self) -> None:
+    async def test_ages_keep_growing_between_polls(self) -> None:
         """輪詢間隔 600 秒時同一份結果會重畫很多次；推導時間不得停在取得當下（終審 #3）。"""
         fetched = int(time.time()) - 600
         view = jobs_view_from([claim_status("claim-a", derived_unix=fetched - 5)], now=fetched)
@@ -356,18 +358,12 @@ class FreshnessAtRenderTimeTests(unittest.IsolatedAsyncioTestCase):
         def row() -> str:
             return str(app.query_one("#global-jobs").root.children[0].label)
 
-        def card() -> str:
-            return str(app.screen.query_one("#manager-modal").renderable)
-
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
             self.assertIn("推導 10m前", row())
             with patch("paulshaclaw.cockpit.app.time.time", return_value=fetched + 7_200.0):
                 app._on_refresh_tick()
                 self.assertIn("推導 2h前", row())
-                app.action_manager_panel()
-                await pilot.pause()
-                self.assertIn("推導 2h前", card())
             with patch("paulshaclaw.cockpit.app.time.time", return_value=fetched + 86_400.0):
                 app._on_refresh_tick()
-                self.assertIn("推導 1d前", card())
+                self.assertIn("推導 1d前", row())

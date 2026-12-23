@@ -296,8 +296,11 @@ class StaticJobsPoller:
     """cockpit 測試用：固定回傳一個 ``JobsView``，不起執行緒、不連 socket。"""
 
     def __init__(self, view=None) -> None:
+        from paulshaclaw.thala.monitor import ThalaMonitorClient
         from paulshaclaw.thala.view import STATE_NOT_CONFIGURED, JobsView
 
+        #: Thala 瀏覽器（``m``）用的 client；需要查詢的測試換成接假 server 的。
+        self.client = ThalaMonitorClient(None)
         self.view = view if view is not None else JobsView(state=STATE_NOT_CONFIGURED, reason="test")
         self.started = 0
         self.stopped = 0

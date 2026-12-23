@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable
 
 from paulshaclaw.thala.poller import ThalaJobsPoller
-from paulshaclaw.thala.view import JobsView, format_status_text
+from paulshaclaw.thala.view import JobsView
 
 from . import branding, cost_bar, sysmon
 
@@ -62,7 +62,7 @@ except Exception:  # pragma: no cover - fallback when textual not installed
             pass
 
 from .actions import LayoutActionService
-from .help import HelpModal
+from .help import HelpModal, ModalScreen
 from .jobs_panel import (
     JobsPanel,
     _display_width,
@@ -74,9 +74,9 @@ from .jobs_panel import (
     _STATUS_STYLE,
     status_style,
 )
-from .manager_panel import ManagerModal
 from .models import JobSummary, PaneRecord
 from .store import CockpitState
+from .thala_browser import ThalaBrowser
 from .thala_jobs import build_claim_nodes, jobs_border, jobs_message
 
 
@@ -162,7 +162,7 @@ class CockpitApp(App[None]):
     BINDINGS = [
         Binding("tab", "focus_next", "切換面板"),
         Binding("j", "toggle_jobs", "JOBS 收合"),
-        Binding("m", "manager_panel", "thala 狀態"),
+        Binding("m", "thala_browser", "thala 狀態"),
         Binding("t", "manager_tick", "tick（已停用）"),
         Binding("c", "focus_cockpit", "回 cockpit"),
         Binding("question_mark", "show_help", "說明"),
@@ -271,14 +271,13 @@ class CockpitApp(App[None]):
             pass
 
     def _check_jobs_update(self) -> None:
-        """UI 執行緒定期檢查 poller 是否有新結果；有才重畫 JOBS 與狀態卡。"""
+        """UI 執行緒定期檢查 poller 是否有新結果；有才重畫 JOBS。"""
         if self.jobs_poller.latest() is self._last_jobs_view:
             return
         try:
             self._refresh_jobs_panel()
         except Exception:
             pass
-        self._refresh_manager_panel()
 
     _MON_COL = 15   # banner 各列補到的固定可見寬
     _MON_GAP = 2    # banner 與監控列間距
@@ -386,7 +385,6 @@ class CockpitApp(App[None]):
             self._refresh_jobs_panel()
         except Exception:  # 計時器回呼拋例外會讓 Textual 結束 app（連帶收掉整個 operator shell）
             pass
-        self._refresh_manager_panel()
 
     def _on_sysmon_tick(self) -> None:
         """高頻（htop 步調）系統監控刷新：只讀 /proc 就地更新 banner，不碰 tmux、不重建清單，
@@ -423,20 +421,12 @@ class CockpitApp(App[None]):
         self.state = self.state.move_selection(1)
         self._refresh_widgets()
 
-    def _help_modal_open(self) -> bool:
-        try:
-            return isinstance(self.screen, HelpModal)
-        except Exception:
-            return False
-
-    def _manager_modal_open(self) -> bool:
-        try:
-            return isinstance(self.screen, ManagerModal)
-        except Exception:
-            return False
-
     def _background_actions_blocked(self) -> bool:
-        return self._help_modal_open() or self._manager_modal_open()
+        """說明、Thala 瀏覽器或全文檢視開著：不得操作底下的主畫面。"""
+        try:
+            return isinstance(self.screen, ModalScreen)
+        except Exception:
+            return False
 
     def _selected_list_index(self) -> int:
         selected_offset = 1 if self.state.active_pane is not None else 0
@@ -462,7 +452,8 @@ class CockpitApp(App[None]):
             return
         self.actions.return_to_cockpit(self.state.cockpit_pane_id)
 
-    def _on_help_closed(self, _result: object | None = None) -> None:
+    def _on_modal_closed(self) -> None:
+        """說明或 Thala 瀏覽器關閉後：重讀 pane 並重畫主畫面，不停在開啟前的內容。"""
         self._reconcile_state()
 
     def action_show_help(self) -> None:
@@ -471,36 +462,18 @@ class CockpitApp(App[None]):
         self._last_click = None
         self.push_screen(HelpModal(self.BINDINGS))
 
-    def _thala_status_text(self) -> str:
-        return format_status_text(self.jobs_poller.latest().with_ages_at(time.time()))
-
-    def action_manager_panel(self) -> None:
-        """`m`：顯示 thala 狀態摘要（讀 poller 的最新結果，不在 UI 執行緒查詢）。"""
-        if self._help_modal_open():
+    def action_thala_browser(self) -> None:
+        """`m`：開啟全畫面 Thala 瀏覽器（展開才在背景查詢，不阻塞 UI）。"""
+        if self._background_actions_blocked():
             return
         self._last_click = None
-        text = self._thala_status_text()
-        if self._manager_modal_open():
-            try:
-                self.screen.update_text(text)
-            except Exception:
-                pass
-            return
-        self.push_screen(ManagerModal(text))
+        self.push_screen(ThalaBrowser(self.jobs_poller.client))
 
     def action_manager_tick(self) -> None:
         """`t`：舊 manager tick 已停用（WP-C8）——只提示，不送請求、不起執行緒。"""
         if self._background_actions_blocked():
             return
         self._notify_soft(MANAGER_TICK_DISABLED_NOTICE, severity="warning")
-
-    def _refresh_manager_panel(self) -> None:
-        if not self._manager_modal_open():
-            return
-        try:
-            self.screen.update_text(self._thala_status_text())
-        except Exception:
-            pass
 
     def action_quit_app(self) -> None:
         if self._background_actions_blocked():
@@ -625,7 +598,6 @@ class CockpitApp(App[None]):
         # row-for-row.
         items = self._work_list_items(active)
         if items != self._last_work_items:
-            self._last_work_items = items
             work_list = self._main_widget("#work-list", ListView)
             work_list.clear()
             for renderable, pane_id in zip(
@@ -643,6 +615,7 @@ class CockpitApp(App[None]):
             except Exception:
                 pass
             self._set_border(work_list, "WORK · panes", format_work_pane_subtitle(self.state))
+            self._last_work_items = items  # 重建成功才記；中途失敗時下一次刷新會重來，不會停在舊清單
 
         self._refresh_jobs_panel()
 
