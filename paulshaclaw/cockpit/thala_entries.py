@@ -3,6 +3,7 @@
 - 欄位照 thala 給的順序逐項列出，認不得的欄位也列出；標籤只是摘要，完整內容在全文。
 - 有 ``load`` 的節點展開時才查詢；沒有子節點的列按 enter 看 ``text()`` 全文，或（``more``）載入下一頁。
 - 是否結案以 ``closure`` 為準，不看 ``closed``：退回與取消的 claim 在 view 裡仍是 ``closed: false``。
+- 資料表一律依 thala 回覆的欄名處理：表名與欄名會隨 thala 版本改變，沒見過或消失的都不算錯誤。
 """
 from __future__ import annotations
 
@@ -11,9 +12,10 @@ import re
 import time
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Callable, Iterator, Mapping
+from typing import Callable, Iterator, Mapping, Sequence
 
 from paulshaclaw.thala.monitor import (
+    ROWS_PER_PAGE,
     ClaimStatus,
     DecisionItem,
     JobDetail,
@@ -22,6 +24,10 @@ from paulshaclaw.thala.monitor import (
     MonitorSession,
     ReasonTag,
     RuntimeSummary,
+    TablePage,
+    TableQueryFailed,
+    TableRow,
+    ThalaMonitorError,
     ViewUnavailable,
 )
 from paulshaclaw.thala.poller import view_for_error
@@ -157,8 +163,13 @@ def _unfolded(entry: Entry) -> Entry:
     return replace(entry, expand=True, children=tuple(map(_unfolded, entry.children)))
 
 
+TABLES_UNSUPPORTED = "此版 Thala 不支援資料表查詢，或查詢失敗"
+
+
 def error_text(exc: Exception) -> str:
     """查詢失敗的一行說明。"""
+    if isinstance(exc, TableQueryFailed):
+        return TABLES_UNSUPPORTED
     text = describe_state(view_for_error(exc))
     return f"{text}：{exc.reason}" if isinstance(exc, ViewUnavailable) and exc.reason else text
 
@@ -275,6 +286,238 @@ def load_doctor(session: MonitorSession) -> Loaded:
     return Loaded((notice, *entries), f"{count} 項 · 不含資料完整性檢查")
 
 
+# -- 資料表（tables／table_rows） ------------------------------------------------
+
+#: 常看的資料表的中文名稱；claim 與 job 的資料表照這個順序排在最前面，其餘照表名。
+TABLE_NAMES = {
+    "jobs": "工作",
+    "job_results": "結果",
+    "job_usage": "用量",
+    "job_selection_traces": "選模紀錄",
+    "specs": "規格",
+    "authorization": "授權",
+    "plans": "計畫",
+    "decisions": "決定",
+    "answer_requests": "回答",
+    "evidence": "證據",
+    "review_quality": "審查品質",
+    "candidates": "候選成果",
+    "git_operations": "Git 操作",
+    "budget_ledger": "預算帳",
+    "notifications": "事件",
+}
+NOT_PROVIDED = "未提供（有值，但 Thala 沒有傳回）"
+#: 資料列的標籤裡，每一欄只取這麼多字，後面的欄位才看得到。
+CELL_LIMIT = 40
+#: 很長、又看不出差別的欄位，在標籤裡排到後面；第一欄（通常是主鍵）除外。
+_LATE_COLUMNS = ("_id", "_identity", "_digest", "_json")
+
+#: 一張表的查詢條件（欄名與值，要全部符合）；空的就是整張表。
+Condition = tuple[tuple[str, object], ...]
+
+
+def _table_label(table: str) -> str:
+    return f"{TABLE_NAMES[table]} {table}" if table in TABLE_NAMES else table
+
+
+def _row_note(row: TableRow, known: Mapping[str, object]) -> str:
+    """一列的單行摘要；NULL 與 ``known``（上層已寫明的 claim 或 job）省略。"""
+    cells = {**row.values, **dict.fromkeys(row.omitted, NOT_PROVIDED)}
+    first = next(iter(cells), "")
+    return " · ".join(
+        f"{key}={brief(cells[key], key)[:CELL_LIMIT]}"
+        for key in sorted(cells, key=lambda key: key != first and key.endswith(_LATE_COLUMNS))
+        if cells[key] is not None and not (key in known and known[key] == cells[key])
+    )
+
+
+def _cell(name: str, value: object) -> object:
+    """``*_json`` 欄的物件與清單解開成可展開的內容；其他照原樣（內容是 ``null`` 的字串不能變成 NULL）。"""
+    if name.endswith("_json") and isinstance(value, str) and value[:1] in ("{", "["):
+        try:
+            return json.loads(value)
+        except ValueError:
+            pass
+    return value
+
+
+def load_row(session: MonitorSession, table: str, rowid: int, known: Mapping[str, object]) -> Loaded:
+    """重查一列，列出所有欄位；清單只留摘要，不留整頁內容。"""
+    (page,) = session.table_rows([(table, {})], before=rowid + 1, limit=1)
+    if isinstance(page, ThalaMonitorError):
+        raise page
+    if not page.rows or page.rows[0].rowid != rowid:
+        return Loaded((), "這一列已不存在")
+    (row,) = page.rows
+    data = {name: _cell(name, value) for name, value in row.values.items()} | dict.fromkeys(row.omitted, NOT_PROVIDED)
+    entries = (
+        replace(entry, note="NULL") if entry.key in data and data[entry.key] is None else entry
+        for entry in document_entries(data, {})
+    )
+    return Loaded(tuple(entries), _row_note(row, known))
+
+
+def _merge_pages(
+    table: str,
+    found: Mapping[Condition, TablePage | ThalaMonitorError],
+    known: Mapping[str, object],
+    shown: int = 0,
+    total: int | None = None,
+) -> Loaded:
+    """同一張表各個條件查到的頁合併成一頁：同一列只列一次，新到舊。``shown`` 是前面幾頁的筆數。"""
+    rows: dict[int, TableRow] = {}
+    floor = None
+    for page in found.values():
+        if isinstance(page, ThalaMonitorError):
+            raise page
+        rows.update((row.rowid, row) for row in page.rows)
+        if page.next is not None:
+            floor = page.next if floor is None else max(floor, page.next)
+    # 還有下一頁的條件只查到它的 next；比它舊的列留給下一頁，才不會漏掉或重複。
+    entries = [
+        Entry(
+            key=str(rowid),
+            label=f"#{rowid}",
+            note=_row_note(row, known),
+            load=partial(load_row, table=table, rowid=rowid, known=known),
+        )
+        for rowid, row in sorted(rows.items(), reverse=True)
+        if floor is None or rowid >= floor
+    ]
+    shown += len(entries)
+    if floor is not None:
+        more = partial(load_rows, table=table, conditions=tuple(found), known=known, before=floor, shown=shown)
+        entries.append(Entry(key="↓", label="↓ 載入更舊的資料列", more=more))
+    if floor is None:
+        note = f"{shown:,} 筆"
+    elif total is None:
+        note = f"已載入 {shown:,} 筆，還有更舊的"
+    else:
+        note = f"{total:,} 筆，已載入 {shown:,} 筆"
+    return Loaded(tuple(entries), note)
+
+
+def load_rows(
+    session: MonitorSession,
+    table: str,
+    conditions: tuple[Condition, ...],
+    known: Mapping[str, object],
+    before: int | None = None,
+    shown: int = 0,
+) -> Loaded:
+    """一張表裡符合任一條件的列，新到舊的一頁；沒有條件就是整張表，另外標示目前的總筆數。"""
+    counts = {} if conditions[0] else {info.name: info.rows for info in session.tables()}
+    pages = session.table_rows([(table, dict(condition)) for condition in conditions], before)
+    return _merge_pages(table, dict(zip(conditions, pages)), known, shown, counts.get(table))
+
+
+def load_tables(session: MonitorSession) -> Loaded:
+    tables = session.tables()
+    entries = tuple(
+        Entry(
+            key=info.name,
+            label=_table_label(info.name),
+            note=f"{info.rows:,} 筆",
+            load=partial(load_rows, table=info.name, conditions=((),), known={}),
+        )
+        for info in tables
+    )
+    return Loaded(entries, f"{len(tables)} 張（{sum(not info.rows for info in tables)} 張空表）")
+
+
+#: 沒有 claim_id／job_id 欄、只以其他識別碼關聯的列：（來源表, 識別碼欄, 對方的欄名）。
+#: 識別碼取自來源表已查到的列；對方是任何有該欄的表，不限定表名。
+Link = tuple[str, str, tuple[str, ...]]
+_LINKS: tuple[Link, ...] = (
+    ("decisions", "decision_id", ("decision_id",)),
+    ("decision_clock", "op_id", ("op_id",)),
+    ("candidates", "candidate_id", ("parent_candidate_id", "child_candidate_id")),
+    ("git_operations", "operation_id", ("operation_id",)),
+    ("worktrees", "worktree_id", ("worktree_id",)),
+    ("judgment_shadow_inputs", "shadow_id", ("shadow_id",)),
+    ("isolation_incidents", "incident_id", ("incident_id",)),
+    ("interventions", "intervention_id", ("intervention_id",)),
+    ("interventions", "op_id", ("op_id",)),
+)
+_CLAIM_LINKS = (
+    ("claims", "spec_id", ("spec_id",)),
+    ("budgets", "budget_id", ("budget_id",)),
+    *_LINKS,
+)
+#: 預算帳只有 bind 與 settle 帶 job_id；reserve、estimate、release 要靠預留碼。審查品質只帶 claim_id 與 evidence_id。
+_JOB_LINKS = (
+    ("evidence", "evidence_id", ("evidence_id",)),
+    ("jobs", "reservation_id", ("reservation_id",)),
+    ("job_api_reservations", "reservation_id", ("reservation_id",)),
+    *_LINKS,
+)
+
+
+def _direct_conditions(columns: Sequence[str], scope: Mapping[str, object]) -> list[Condition]:
+    """``scope`` 的欄位（claim_id，或 job_id 與 attempt）都齊全的條件，含帶前綴的，例如 ``origin_job_id`` 與
+    ``origin_attempt``。job_id 與 attempt 缺一就不算：分不出是哪一次 attempt。"""
+    first = next(iter(scope))
+    prefixes = [name.removesuffix(first) for name in columns if name.endswith(first)]
+    return [
+        tuple((prefix + name, value) for name, value in scope.items())
+        for prefix in prefixes
+        if all(prefix + name in columns for name in scope)
+    ]
+
+
+def load_history(session: MonitorSession, scope: Mapping[str, object], links: tuple[Link, ...]) -> Loaded:
+    """一個 claim 或一次 job attempt 在所有資料表裡的列；沒有資料的表不列。
+
+    要查哪些表由 thala 回覆的欄名決定：先查直接帶有這些欄的表，再依查到的識別碼查關聯的表，直到沒有新的。
+    """
+    columns = {info.name: info.columns for info in session.tables() if info.rows}
+    direct = {table: _direct_conditions(names, scope) for table, names in columns.items()}
+    found: dict[str, dict[Condition, TablePage | ThalaMonitorError]] = {}
+    cut: dict[str, str] = {}  # 關聯查不全的表 → 只查了最新一頁的來源表（隔幾層都一樣）
+    wanted = [(table, condition) for table, conditions in direct.items() for condition in conditions]
+    while wanted:
+        pages = session.table_rows([(table, dict(condition)) for table, condition in wanted])
+        for (table, condition), page in zip(wanted, pages):
+            found.setdefault(table, {})[condition] = page
+        wanted = []
+        for source, column, targets in links:
+            pages = [page for page in found.get(source, {}).values() if isinstance(page, TablePage)]
+            values = dict.fromkeys(
+                row.values.get(column)
+                for page in pages
+                for row in page.rows
+                # claims 也會查到子 claim；只跟著這個 claim 自己的那一列。沒有這些欄的來源表整張都算。
+                if all(row.values.get(name, value) == value for name, value in scope.items())
+            )
+            values.pop(None, None)
+            for table, names in columns.items():
+                related = [((target, value),) for target in targets if target in names for value in values]
+                if table != source and related:
+                    wanted += [(table, item) for item in related if item not in found.get(table, {})]
+                    if not direct[table] and (source in cut or any(page.next is not None for page in pages)):
+                        cut[table] = cut.get(source, source)
+
+    entries = []
+    for table, conditions in _ordered(dict(sorted(found.items())), tuple(TABLE_NAMES)).items():
+        known = dict(cell for condition in direct[table] for cell in condition)
+        try:
+            loaded = _merge_pages(table, conditions, known)
+        except ThalaMonitorError as exc:
+            loaded = Loaded((), f"⚠ {error_text(exc)}")
+        else:
+            if not loaded.entries:
+                continue
+        # 寫在標籤而不是摘要：載入更舊的列之後，摘要會換成新的筆數。
+        partly = f"（只含最新 {ROWS_PER_PAGE} 筆 {cut[table]} 關聯到的）" if table in cut else ""
+        entries.append(Entry(key=table, label=_table_label(table) + partly, note=loaded.note, children=loaded.entries))
+    return Loaded(tuple(entries), f"{len(entries)} 張有資料")
+
+
+def _history_entry(what: str, scope: Mapping[str, object], links: tuple[Link, ...]) -> Entry:
+    load = partial(load_history, scope=scope, links=links)
+    return Entry(key="tables", label="資料表", note=f"展開列出各資料表裡{what}", load=load)
+
+
 # -- claim（status＋next_step） ------------------------------------------------
 
 CLAIM_NAMES = {
@@ -301,8 +544,8 @@ CLAIM_NAMES = {
 }
 #: 結案後 view 仍留著當時的詢問（decision queue 不列），不能看起來像在等回答。
 STALE_QUESTIONS = "結案前的詢問（已失效）"
-#: 協定 3 沒有「某 claim 的全部 job」查詢；已結案的 claim 通常一個都不會提到，要說明清楚。
-JOBS_ARE_PARTIAL = "只含這份回覆提到的 job；Thala 目前沒有列出歷來 job 的查詢"
+#: 查不到 ``jobs`` 表時只列得出回覆提到的 job；已結案的 claim 通常一個都不會提到，要說明清楚。
+JOBS_ARE_PARTIAL = f"只含這份回覆提到的 job；{TABLES_UNSUPPORTED}"
 #: 先列要看的，其餘照回覆的順序。
 _CLAIM_FIRST = ("closure", "questions", "progress", "rendered", "cost")
 
@@ -334,17 +577,48 @@ def _job_refs(value: object) -> Iterator[JobRef]:
         yield from _job_refs(item)
 
 
-def _job_entries(claim: str, view: ClaimView, data: Mapping[str, object]) -> tuple[Entry, ...]:
+def _mentioned_jobs(view: ClaimView, data: Mapping[str, object]) -> dict[JobRef, str]:
+    """回覆提到的 job attempt 與它們的處境（執行中、等待啟動…）。"""
     roles: dict[JobRef, list[str]] = {}
     for job in view.jobs:
         reasons = f"（{'、'.join(job.refusals)}）" if job.refusals else ""
         roles.setdefault(job.ref, []).append(job.role_label + reasons)
     for ref in _job_refs(data):
         roles.setdefault(ref, [])
-    return tuple(
-        Entry(key=ref.label, label=ref.label, note="、".join(items), load=partial(load_job, claim=claim, ref=ref))
-        for ref, items in roles.items()
-    )
+    return {ref: "、".join(items) for ref, items in roles.items()}
+
+
+def _job_entry(claim: str, ref: JobRef, *notes: str) -> Entry:
+    note = " · ".join(filter(None, notes))
+    return Entry(key=ref.label, label=ref.label, note=note, load=partial(load_job, claim=claim, ref=ref))
+
+
+def load_jobs(
+    session: MonitorSession, claim: str, mentioned: Mapping[JobRef, str], before: int | None = None, shown: int = 0
+) -> Loaded:
+    """``jobs`` 表裡這個 claim 的所有 attempt，新到舊；claim 回覆提到的（``mentioned``）排在第一頁最前面。"""
+    (page,) = session.table_rows([("jobs", {"claim_id": claim})], before)
+    if isinstance(page, ThalaMonitorError):
+        raise page
+    notes: dict[JobRef, str] = {}
+    for cells in (row.values for row in page.rows):
+        ref = JobRef.parse({"job": cells.get("job_id"), "attempt": cells.get("attempt")})
+        if ref is None:
+            raise ThalaMonitorError("jobs 表沒有 job_id 與 attempt 欄")
+        stage, persona, harness, model, state = (
+            str(cells.get(name) or "")[:CELL_LIMIT]
+            for name in ("stage_id", "persona", "agent_harness", "agent_model", "state")
+        )
+        agent = "/".join(filter(None, (harness, model)))
+        notes[ref] = " · ".join(filter(None, (stage, persona, agent, state)))
+    refs = [*(mentioned if before is None else ()), *(ref for ref in notes if ref not in mentioned)]
+    entries = [_job_entry(claim, ref, mentioned.get(ref, ""), notes.get(ref, "")) for ref in refs]
+    shown += len(entries)
+    if page.next is None:
+        return Loaded(tuple(entries), f"{shown} 個")
+    more = partial(load_jobs, claim=claim, mentioned=mentioned, before=page.next, shown=shown)
+    entries.append(Entry(key="↓", label="↓ 載入更舊的 job", more=more))
+    return Loaded(tuple(entries), f"已載入 {shown} 個，還有更舊的")
 
 
 def load_claim(session: MonitorSession, claim: str, known: Mapping[str, object] | None = None) -> Loaded:
@@ -376,16 +650,17 @@ def load_claim(session: MonitorSession, claim: str, known: Mapping[str, object] 
         _unfolded(entry) if entry.key == "closure" else replace(entry, expand=entry.key == "questions" and not closed)
         for entry in fields
     ]
-    jobs = _job_entries(claim, view, data)
-    known_jobs = Entry(
-        key="jobs",
-        label="job",
-        note=f"{len(jobs)} 個 · {JOBS_ARE_PARTIAL}",
-        children=jobs,
-        text=lambda: JOBS_ARE_PARTIAL,
-        expand=True,
+    mentioned = _mentioned_jobs(view, data)
+    try:
+        jobs = load_jobs(session, claim, mentioned)
+    except ThalaMonitorError:
+        partial_list = tuple(_job_entry(claim, ref, role) for ref, role in mentioned.items())
+        jobs = Loaded(partial_list, f"{len(partial_list)} 個 · {JOBS_ARE_PARTIAL}")
+    job_list = Entry(
+        key="jobs", label="job", note=jobs.note, children=jobs.entries, text=lambda: jobs.note, expand=True
     )
-    return Loaded((*problem, full, known_jobs, *entries), _claim_note(view))
+    history = _history_entry("這個 claim 的資料列（各次 attempt 的結果等在 job 底下）", {"claim_id": claim}, _CLAIM_LINKS)
+    return Loaded((*problem, full, job_list, history, *entries), _claim_note(view))
 
 
 # -- job（inspect） ------------------------------------------------------------
@@ -413,11 +688,17 @@ def _outcome(results: object) -> tuple[str, ...]:
 
 
 def load_job(session: MonitorSession, claim: str, ref: JobRef) -> Loaded:
-    reply = session.inspect(claim, ref)
+    history = _history_entry("這次 attempt 的資料列", {"job_id": ref.job, "attempt": ref.attempt}, _JOB_LINKS)
+    try:
+        reply = session.inspect(claim, ref)
+    except ThalaMonitorError as exc:  # 例如整份超過單行上限、逾時；資料表展開時另外連線查，仍看得到
+        reason = error_text(exc)
+        return Loaded((Entry(key="!", label=f"⚠ {reason}", text=lambda: reason), history), "⚠ 讀不到執行內容")
     data = reply["job"]
     detail = JobDetail.parse(ref, reply)
     parts = (*_outcome(data.get("results")), detail.stage, detail.persona, detail.agent_model, detail.state)
-    return Loaded(document_entries(data, JOB_NAMES), " · ".join(part or MISSING for part in parts))
+    full, *fields = document_entries(data, JOB_NAMES)
+    return Loaded((full, history, *fields), " · ".join(part or MISSING for part in parts))
 
 
 # -- claim 清單 ----------------------------------------------------------------
@@ -490,4 +771,5 @@ SECTIONS = (
     Entry(key="decision_queue", label="待回答", load=load_questions),
     Entry(key="open", label="未結案 claim", load=load_open_claims),
     Entry(key="closed", label="已結案 claim", load=load_closed_claims),
+    Entry(key="tables", label="資料表", load=load_tables),
 )

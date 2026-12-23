@@ -315,7 +315,9 @@ cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 
 - `psc coordinator ...` / `psc deck ...` / `psc monitor ...`：已於 Thala M6 退役，只印替代做法（cockpit JOBS、`/manager status`）。
 - `psc memory ...`：印出已遷移至 `paulsha-hippo` 的指引。
 - [`scripts/start.sh`](./scripts/start.sh)：串起 bot、cost footer、dream 與 cockpit 所需的 operator shell 行為；不管理任何編排平面服務。
-- cockpit：JOBS 只列未結案的 claim 與最近結案（至多 50 件，新到舊）；其餘在按 `m` 開的全畫面 Thala 瀏覽器：一棵樹、展開才查詢，按 enter 看全文、`r` 重查該節點、esc 返回。JOBS 的游標停在某個 claim 上時，會直接開到該 claim。各節：「執行環境」（`runtime_status`）、「診斷」（`doctor`；monitor 不計算的欄位標示「未計算」，monitor 不做的資料完整性檢查——state witness、未經 store 的變更、稽核觸發器、ops 簽收、break-glass、merge queue 內已結案的 claim——列在該節第一列，要用 Thala 的 `doctor` 指令查）、「待回答」（decision queue）、「未結案 claim」、「已結案 claim」（全部，每頁 100 件）。展開 claim 可看所有欄位與它提到的 job，再展開 job 看輸入、結果、用量與選模紀錄（job 載入後，該列最前面是 completed 或失敗類別與結束碼）；monitor 協定 3 不提供某個 claim 的完整 job 清單，所以只列得出回覆提到的 job。
+- cockpit：JOBS 只列未結案的 claim 與最近結案（至多 50 件，新到舊）；其餘在按 `m` 開的全畫面 Thala 瀏覽器：一棵樹、展開才查詢，按 enter 看全文、`r` 重查該節點、esc 返回。JOBS 的游標停在某個 claim 上時，會直接開到該 claim。各節：「執行環境」（`runtime_status`）、「診斷」（`doctor`；monitor 不計算的欄位標示「未計算」，monitor 不做的資料完整性檢查——state witness、未經 store 的變更、稽核觸發器、ops 簽收、break-glass、merge queue 內已結案的 claim——列在該節第一列，要用 Thala 的 `doctor` 指令查）、「待回答」（decision queue）、「未結案 claim」、「已結案 claim」（全部，每頁 100 件）、「資料表」（Thala 的所有資料表與筆數）。展開 claim 可看所有欄位與它的每次 job attempt，再展開 job 看輸入、結果、用量與選模紀錄（job 載入後，該列最前面是 completed 或失敗類別與結束碼）。
+  - 資料表：展開一張表看最新的列，「載入更舊」往前翻，展開一列看所有欄位（NULL 顯示為 `NULL`；有值但 Thala 沒有傳回的標示「未提供」）。claim 與每次 job attempt 底下也各有一個「資料表」，只列屬於它的資料列：依欄名找出所有帶 `claim_id`（或 `job_id` 加 `attempt`，含 `origin_job_id` 這類帶前綴的）的表，再加上以其他識別碼關聯的規格、預算帳、決定時間、worktree 事件等；沒有資料的表不列。
+  - 需要 Thala 支援唯讀查詢 `tables` 與 `table_rows`（協定仍為 3）；較舊的 Thala 在這些節點顯示「此版 Thala 不支援資料表查詢，或查詢失敗」，claim 底下只列得出回覆提到的 job，其他各節不受影響。
 - Telegram：`/manager status` 查 Thala（open claim 數、待回答、需處理、執行中的 job）；`/manager tick` 與 `/dispatch <task_id>` 已停用（`/dispatch %<pane> <訊息>` 照常轉送到 tmux pane）。
 - **bot 主動告警**（掛在 listener 既有的 polling 迴圈，不另起常駐進程；只通知、不做容量治理）：
   - bro-queue 積壓超過 `PSC_BRO_QUEUE_ALERT_THRESHOLD_SECONDS`（預設 600 秒）未消化時告警（#275）。

@@ -1,8 +1,11 @@
 """thala monitor 協定 3 consumer client（M6 WP-C6／C10）。"""
 from __future__ import annotations
 
+import json
 import os
+import socket
 import stat
+import threading
 import time
 
 import pytest
@@ -12,7 +15,9 @@ from paulshaclaw.thala.monitor import (
     CursorExpired,
     IncompatibleProtocol,
     JobRef,
+    MonitorSession,
     NotFound,
+    TableQueryFailed,
     ThalaMonitorClient,
     ThalaNotConfigured,
     ThalaUnavailable,
@@ -20,6 +25,7 @@ from paulshaclaw.thala.monitor import (
     resolve_socket_path,
 )
 from thala_fake_monitor import (
+    OMITTED,
     FakeMonitorServer,
     FakeMonitorState,
     claim_status,
@@ -27,6 +33,7 @@ from thala_fake_monitor import (
     doctor_view,
     job_inspect,
     runtime_view,
+    table,
 )
 
 
@@ -342,6 +349,110 @@ def test_inspect_returns_the_whole_reply() -> None:
             assert session.inspect_job("claim-a", JobRef("job-1", 1)).stage == "build"
 
 
+def test_tables_and_table_rows_carry_names_counts_filters_and_omitted_cells() -> None:
+    state = FakeMonitorState(
+        tables={
+            "jobs": table("job_id attempt note", ("job-1", 1, None), ("job-1", 2, OMITTED), ("job-2", 2, "x")),
+            "empty": table("a"),
+        }
+    )
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path, timeout=2).session() as session:
+            assert [(info.name, info.rows, info.columns) for info in session.tables()] == [
+                ("empty", 0, ("a",)),
+                ("jobs", 3, ("job_id", "attempt", "note")),
+            ]
+            one, null, missing = session.table_rows(
+                [("jobs", {"job_id": "job-1", "attempt": 2}), ("jobs", {"note": None}), ("jobs", {"nope": 1})]
+            )
+            newest, *_ = session.table_rows([("jobs", {})], limit=1)
+            (older,) = session.table_rows([("jobs", {})], before=newest.next)
+        assert server.queries("table_rows")[0] == {
+            "query": "table_rows",
+            "table": "jobs",
+            "filter": {"job_id": "job-1", "attempt": 2},
+            "before": None,
+            "limit": 100,
+        }
+    # 多欄條件要全部符合；未提供的儲存格與 NULL 分得出來，也不會被 null 條件比對到。
+    (row,) = one.rows
+    assert (row.rowid, row.values, row.omitted) == (2, {"job_id": "job-1", "attempt": 2, "note": None}, ("note",))
+    assert [(row.rowid, row.omitted) for row in null.rows] == [(1, ())]
+    assert isinstance(missing, NotFound), "一個查詢失敗不影響同一批的其他查詢"
+    assert [row.rowid for row in newest.rows] == [3] and newest.next == 3
+    assert [row.rowid for row in older.rows] == [2, 1] and older.next is None
+
+
+def test_older_thala_rejects_table_queries_but_keeps_the_connection() -> None:
+    with FakeMonitorServer() as server:
+        with ThalaMonitorClient(server.path, timeout=2).session() as session:
+            with pytest.raises(TableQueryFailed):
+                session.tables()
+            assert isinstance(session.table_rows([("jobs", {})])[0], TableQueryFailed)
+            assert session.runtime_status().identity.db_identity == "db-a"
+        assert server.connections == 1
+
+
+def test_a_batch_is_sent_before_waiting_for_the_first_reply() -> None:
+    """thala 每次等下一個請求至少 10 毫秒；逐一往返的話，展開一個 claim 要多等半秒以上。"""
+    ours, theirs = socket.socketpair()
+
+    def serve() -> None:
+        with theirs, theirs.makefile("rwb") as stream:
+            queries = [json.loads(stream.readline())["query"] for _ in range(3)]  # 收齊三個才回覆
+            for query in queries:
+                stream.write(json.dumps({"table_rows": {"columns": [query["table"]], "rows": []}}).encode() + b"\n")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    session = MonitorSession(ours, timeout=2, protocol=3, supported_protocols=(3,))
+    replies = session.request_all([{"query": "table_rows", "table": name} for name in "abc"], "table_rows")
+    session.close()
+    thread.join(timeout=2)
+    assert [reply["columns"] for reply in replies] == [["a"], ["b"], ["c"]]
+
+
+def test_large_batches_are_split_and_stay_in_order(monkeypatch) -> None:
+    """一次送太多會讓兩邊都卡在寫入。"""
+    sent: list[int] = []
+    send_line = MonitorSession._send_line
+
+    def record(session, payload, deadline) -> None:
+        sent.append(payload.count(b"\n"))
+        send_line(session, payload, deadline)
+
+    state = FakeMonitorState(tables={"t": table("n", *((n,) for n in range(250)))})
+    with FakeMonitorServer(state) as server:
+        with ThalaMonitorClient(server.path, timeout=5).session() as session:
+            monkeypatch.setattr(MonitorSession, "_send_line", record)
+            pages = session.table_rows([("t", {"n": n}) for n in range(250)])
+    assert sent == [100, 100, 50]
+    assert [page.rows[0].values["n"] for page in pages] == list(range(250))
+
+
+def test_a_batch_of_long_requests_and_replies_does_not_block_both_sides() -> None:
+    """thala 逐筆讀、逐筆回；回覆沒人收時它就停止讀請求，兩邊不能都停在寫入。"""
+    ours, theirs = socket.socketpair()
+    long = "x" * 300_000
+
+    def serve() -> None:
+        with theirs, theirs.makefile("rwb") as stream:
+            for line in stream:
+                name = json.loads(line)["query"]["table"]
+                stream.write(json.dumps({"table_rows": {"columns": [name, long], "rows": []}}).encode() + b"\n")
+                stream.flush()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    session = MonitorSession(ours, timeout=5, protocol=3, supported_protocols=(3,))
+    names = [str(n) for n in range(10)]
+    queries = [{"query": "table_rows", "table": name, "filter": {"note": long}} for name in names]
+    replies = session.request_all(queries, "table_rows")
+    session.close()
+    thread.join(timeout=2)
+    assert [reply["columns"][0] for reply in replies] == names
+
+
 def test_client_never_sends_write_shaped_queries() -> None:
     """consumer 只送唯讀查詢；本模組沒有 submit／decide／cancel 之類的請求。"""
     names = {
@@ -353,6 +464,8 @@ def test_client_never_sends_write_shaped_queries() -> None:
         "events",
         "recent_closures",
         "doctor",
+        "tables",
+        "table_rows",
     }
     source = open(monitor.__file__, encoding="utf-8").read()
     sent = {
