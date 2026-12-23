@@ -7,6 +7,30 @@ and this project adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+升級前請先看：
+- 仍靠 cortex 派工的機器，升級後會失去派工功能；本 repo 不提供替代的派工入口。
+- JOBS 與 `/manager status` 需要支援 monitor 協定 3 且提供唯讀 consumer socket 的 Thala，較早的版本查不到狀態，其餘功能照常（README §E）。
+- 升級不會停用舊的 cortex systemd user units，也不會移除 `paulsha-cortex`；裝過舊版的機器請先依 README §D 停用並移除，否則舊 manager 可能繼續在背景派工。
+
+### Added
+- cockpit JOBS 與 Telegram `/manager status` 改讀 Thala 的唯讀 consumer socket（`PSC_THALA_CONSUMER_SOCKET`），以 claim 為父節點列出 job、受阻原因與推導時間；標題列出待回答、需處理與執行中的 claim 數，資料過時或部分查詢失敗時會提示。
+- `/manager status` 的整體期限可用 `PSC_THALA_STATUS_DEADLINE_SECONDS` 調整（預設 3 秒，上限 30 秒）。
+- `custom-skills/add-new-harness/`：把新 harness 接進用量監控時要對齊的契約（週池 formatter、footer 選擇、測試不得讀本機活日誌）。
+
+### Changed
+- `/dispatch <task_id>`、`/manager tick` 與 cockpit 的 `t` 停用，只回停用訊息，不產生任何請求；`/dispatch %<pane> <訊息>` 照常可用。
+- 發行檢查改為驗證依賴閉包不含 `paulsha-cortex`。
+
+### Removed
+- `paulsha-cortex` 依賴，以及啟動時安裝、偵測、啟動 cortex 服務的步驟。
+- `psc coordinator|deck|monitor` 的轉發與 `scripts/cutover-to-planes.sh` 的功能，執行時只印替代做法。
+- cockpit JOBS 的 `g` 鍵與 project／stage／agent 分組，由以 claim 為中心的樹取代。
+
+### Fixed
+- cockpit 的 `m`／`?` 視窗開著時遇到 30 秒週期刷新，不再結束整個 app。
+
 ## [0.2.12] - 2026-10-15
 
 ### Fixed
