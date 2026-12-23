@@ -1019,3 +1019,48 @@ def test_closed_claims_never_get_marks(closure):
     (row,) = group.children
     text = "".join(part for part, _ in row.segments)
     assert text.count("[") == 1 and f"[{claim.closure_label}]" in text
+
+
+# -- Core 停擺時 tick 變舊（終審 #0） -------------------------------------------------
+
+
+def test_old_core_tick_is_warned_and_open_count_is_not_labelled_as_thala_live_count():
+    """Core 停擺但 monitor 照常回覆：thala 的計數停在最後一次 tick，不得當成即時計數。"""
+    from paulshaclaw.thala.view import format_status_text
+
+    six_hours = 6 * 3600
+    view = jobs_view_from(
+        [claim_status("claim-a")], runtime=runtime_view(open_claims=0, tick_unix=100_000), now=100_000 + six_hours
+    )
+    warning = "Core 已 360 分鐘沒有 tick，資料可能過時"
+    assert view.warnings == (warning,)
+    assert (view.open_count, view.open_count_source) == (1, "status")
+    title, subtitle = jobs_border(view)
+    assert title == "JOBS · 1 open" and subtitle == f"thala · 本頁計數 · ⚠ {warning}"
+    text = format_status_text(view)
+    assert f"⚠ {warning}" in text and "open: 1（本頁未結案數）" in text
+
+
+@pytest.mark.parametrize(
+    ("tick_age", "stale"), [(-5, False), (0, False), (180, False), (181, True), (3_600, True)]
+)
+def test_core_tick_threshold_is_three_minutes(tick_age, stale):
+    view = jobs_view_from([], runtime=runtime_view(open_claims=4, tick_unix=100_000), now=100_000 + tick_age)
+    assert bool(view.warnings) is stale
+    assert view.open_count_source == ("status" if stale else "thala")
+
+
+def test_missing_core_tick_is_not_flagged():
+    view = jobs_view_from([claim_status("claim-a")], runtime=runtime_view())
+    assert view.warnings == () and view.open_count_source == "status"
+
+
+def test_poller_puts_the_stale_core_warning_before_other_warnings():
+    state = FakeMonitorState(
+        claims=[claim_status("claim-a")], runtime=runtime_view(open_claims=1, tick_unix=int(time.time()) - 600)
+    )
+    with FakeMonitorServer(state) as server:
+        view = _poller(server, store=_FailingStore(fail_save=True)).poll_once()
+    assert view.state == STATE_OK and len(view.warnings) == 2
+    assert view.warnings[0].startswith("Core 已 10 分鐘沒有 tick")
+    assert "⚠ Core 已 10 分鐘沒有 tick" in jobs_border(view)[1]

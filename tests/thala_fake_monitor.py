@@ -13,6 +13,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -37,8 +38,13 @@ def claim_status(claim: str, **overrides: Any) -> dict[str, Any]:
 
 
 def runtime_view(
-    *, runtime_instance_id: str | None = "rt-a", db_identity: str | None = "db-a", open_claims: int | None = None
+    *,
+    runtime_instance_id: str | None = "rt-a",
+    db_identity: str | None = "db-a",
+    open_claims: int | None = None,
+    tick_unix: int | None = None,
 ) -> dict[str, Any]:
+    """``open_claims`` 有值才帶 tick；``tick_unix`` 預設為現在（Core 正常運作）。"""
     view: dict[str, Any] = {
         "runtime_instance_id": runtime_instance_id,
         "isolation": None,
@@ -55,7 +61,7 @@ def runtime_view(
             "open_claims": open_claims,
             "live_jobs": 0,
             "live_worktrees": 0,
-            "tick_unix": 1_000,
+            "tick_unix": int(time.time()) if tick_unix is None else tick_unix,
         }
     return view
 

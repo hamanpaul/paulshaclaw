@@ -37,6 +37,10 @@ MARK_PROJECTION_ERROR = "投影錯誤"
 #: 次數只增不減、thala 也不提供詢問的 BlockedReason（thala projection.rs 的 question_is_offered）。
 _NEEDS_CANCEL_REASONS = frozenset({"retry_exhausted", "adversarial_review_exhausted"})
 
+#: Core 正常時每隔幾秒就更新 tick；超過這麼久沒更新視為停擺。monitor 由 daemon 提供，
+#: Core 停了仍會用最後的投影照常回覆，status 的 degraded 也不會變，只能靠 tick 的新舊辨識。
+CORE_TICK_STALE_SECONDS = 180
+
 #: 面板狀態。
 STATE_OK = "ok"
 STATE_PENDING = "pending"
@@ -294,8 +298,15 @@ def build_jobs_view(
         for status in snapshot.claims
     ]
     ordered = tuple(sorted(claims, key=_rank))  # sorted 穩定：同級沿用 thala 的順序
-    # open 數量以 thala 的 open claim 計數為準（#393）；拿不到才退回本頁未結案數。
-    if snapshot.runtime.open_claims is not None:
+    tick_unix = snapshot.runtime.tick_unix
+    tick_age = 0 if tick_unix is None else int(current) - tick_unix  # 沒有 tick 資料：無從判斷，不警告
+    core_stale = tick_age > CORE_TICK_STALE_SECONDS
+    if core_stale:
+        # 放最前面：JOBS 副標只顯示第一則警告。
+        warnings = (f"Core 已 {tick_age // 60} 分鐘沒有 tick，資料可能過時", *warnings)
+    # open 數量以 thala 的 open claim 計數為準（#393）；拿不到或 Core 停擺（計數停在最後一次
+    # tick）才退回本頁未結案數。
+    if snapshot.runtime.open_claims is not None and not core_stale:
         open_count, source = snapshot.runtime.open_claims, "thala"
     else:
         open_count, source = sum(1 for claim in ordered if not claim.closed), "status"
