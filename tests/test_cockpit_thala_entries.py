@@ -61,7 +61,7 @@ def _row(entry: Entry) -> str:
 
 def _runtime(**overrides):
     return {
-        **runtime_view(open_claims=2, tick_unix=1_700_000_000),
+        **runtime_view(open_claims=2),
         "gates": [
             {"reason": "drain", "opened_seq": 1, "closed_seq": 5, "detail": "舊的"},
             {"reason": "disk_critical", "opened_seq": 9, "closed_seq": None, "detail": "磁碟不足"},
@@ -90,12 +90,55 @@ def test_runtime_note_summarises_open_claims_jobs_and_only_open_gates() -> None:
     assert _load(load_runtime, runtime=_runtime(tick=None, gates="?")).note == "-- open · -- job · 閘門無"
 
 
+def _stopped_core(minutes: int, open_claims: int = 5) -> dict:
+    return runtime_view(open_claims=open_claims, tick_unix=int(time.time()) - minutes * 60)
+
+
+def test_counts_from_a_stopped_core_are_marked_as_old() -> None:
+    """Core 停了 daemon 仍照常回覆：計數停在最後一次 tick，不能配上新的取得時間看起來像現況。"""
+    warning = "⚠ Core 已 180 分鐘沒有 tick，資料可能過時 · "
+    assert _load(load_runtime, runtime=_stopped_core(180)).note == f"{warning}5 open · 0 job · 閘門無"
+    loaded = _load(load_open_claims, claims=_open_claims(), runtime=_stopped_core(180))
+    assert loaded.note == f"{warning}3 件（Core 計數 5）"
+    # 剛錯過幾次 tick 不算停擺（門檻與 JOBS 相同）。
+    assert _load(load_runtime, runtime=_stopped_core(2)).note == "5 open · 0 job · 閘門無"
+
+
+def test_agent_availability_comes_right_after_the_model() -> None:
+    """窄面板只看得到列首；是否可用要緊接在模型後面，判定時間要能讀。"""
+    agent = {
+        "agent_model": {"harness": "codex", "model": "m-1"},
+        "subscription": "sub-a",
+        "decision": "unavailable_doctor",
+        "label": "不可用",
+        "verified": False,
+        "discovery": None,
+        "observed_unix": 1_700_000_000,
+    }
+    loaded = _load(load_runtime, runtime=_runtime(agents=[agent, "future"]))
+    item, unknown = _by_key(loaded.entries)["agents"].children
+    assert item.label.startswith("agent_model=codex/m-1 · label=不可用 · ")
+    assert {child.key for child in item.children} == set(agent)
+    assert _row(_by_key(item.children)["observed_unix"]).startswith("observed_unix  2023-11-1")
+    assert unknown.label == "future"
+
+
+def test_per_repo_counters_say_which_jobs_they_count() -> None:
+    """Thala 只計有 builder／reviewer job 在執行的根 claim；不是未結案的 claim 數。"""
+    runtime = _runtime(active_claims_per_repo={"owner/repo-a": 1}, active_jobs_per_repo={"owner/repo-a": 2})
+    entries = _by_key(_load(load_runtime, runtime=runtime).entries)
+    assert _row(entries["active_claims_per_repo"]) == (
+        "各 repo 有 builder／reviewer job 執行中的根 claim 數 active_claims_per_repo  owner/repo-a=1"
+    )
+    assert entries["active_jobs_per_repo"].label == "各 repo 執行中的 builder／reviewer job 數 active_jobs_per_repo"
+
+
 # -- 診斷 ---------------------------------------------------------------------
 
 
 def test_doctor_fields_the_monitor_never_computes_are_not_shown_as_zero() -> None:
     loaded = _load(load_doctor, doctor=doctor_view(temporary_refs=0, candidate_refs=3))
-    full, *fields = loaded.entries
+    _, full, *fields = loaded.entries
     entries = _by_key(fields)
     for key in ("orphan_worktrees", "residual_local_branches"):
         assert "未計算" in entries[key].note
@@ -110,13 +153,30 @@ def test_doctor_fields_show_the_real_value_once_the_monitor_computes_them() -> N
     assert entries["orphan_worktrees"].note == "2"
 
 
+def test_doctor_says_which_checks_the_monitor_does_not_run() -> None:
+    """完整性檢查只有 Thala 的 doctor 指令會做；沒有項目不等於沒有問題。"""
+    loaded = _load(load_doctor)
+    assert loaded.note == "0 項 · 不含資料完整性檢查"
+    notice = loaded.entries[0]
+    assert notice.label.startswith("⚠ monitor 不檢查資料完整性")
+    for kind in (
+        "state_witness_mismatch",
+        "mutation_unattested",
+        "trigger_set_drift",
+        "ops_receipt_mismatch",
+        "break_glass_recorded",
+        "merge_queue_closed_claim",
+    ):
+        assert kind in notice.text()
+
+
 def test_doctor_items_are_expanded_and_open_their_full_text() -> None:
     items = [
         {"kind": "tick_slow", "claim": None, "job": None, "detail": "連續 3 次 tick 超過 5 秒"},
         {"kind": "future_kind", "claim": "claim-a", "job": {"job": "job-1", "attempt": 2}, "detail": "x"},
     ]
     loaded = _load(load_doctor, doctor=doctor_view(entries=items))
-    assert loaded.note == "2 項"
+    assert loaded.note.startswith("2 項 · ")
     entry = _by_key(loaded.entries)["entries"]
     assert entry.expand
     first, second = entry.children
@@ -136,7 +196,18 @@ def test_containers_expand_and_empty_values_are_visible_leaves() -> None:
     assert children["list"].note == children["map"].note == "無"
     assert not children["list"].children
     assert children["digests"].note == "1 項"
-    assert children["digests"].children[0].label == "skill · abc"
+    assert _row(children["digests"].children[0]) == "skill · abc"
+
+
+def test_list_items_expand_field_by_field() -> None:
+    """清單項目的單行摘要放不下時，後面的欄位要看得到，不能只剩原始 JSON。"""
+    item = {"binding": {"digest": "0" * 400}, "outcome": {"failed": "timeout"}, "at_unix": 1_700_000_000}
+    (entry,) = value_entry("results", [item]).children
+    assert entry.note == ""
+    fields = _by_key(entry.children)
+    assert _row(fields["outcome"]) == "outcome  failed=timeout"
+    assert fields["at_unix"].note.startswith("2023-11-1")
+    assert json.loads(entry.text()) == item
 
 
 def test_unix_seconds_are_shown_as_local_time_but_kept_raw_in_the_full_text() -> None:
@@ -220,14 +291,16 @@ QUEUE = [["claim-ask", {"resolve_blocked": {"retry_exhausted": "build"}}]]
 
 
 def test_open_claims_use_the_same_order_and_marks_as_jobs() -> None:
+    """推導時間寫絕對時間：瀏覽器不自動更新，「12s前」放著就不對了。"""
     loaded = _load(load_open_claims, claims=_open_claims(), queue=QUEUE, runtime=runtime_view(open_claims=3))
+    derived = "推導 " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(1_000))
     assert loaded.note == "3 件"
     assert [entry.key for entry in loaded.entries] == ["claim-ask", "claim-run", "claim-idle"]
     assert all(entry.load is not None for entry in loaded.entries)
     asked, running, idle = loaded.entries
-    assert asked.note.startswith("[待主 agent 回答] [需 cancel 或調整授權] 推導 ")
-    assert running.note.startswith("[執行中] 推導 ")
-    assert idle.note.startswith("repo-a · main · owner/repo-a#1 · 推導 ")
+    assert asked.note == f"[待主 agent 回答] [需 cancel 或調整授權] {derived}"
+    assert running.note == f"[執行中] {derived}"
+    assert idle.note == f"repo-a · main · owner/repo-a#1 · {derived}"
 
 
 def test_open_claims_missing_from_status_are_pointed_out() -> None:
@@ -307,6 +380,7 @@ def test_claim_detail_has_every_field_of_status_and_next_step() -> None:
     assert _row(entries["questions"]) == "待回答 questions  1 項"
     assert entries["questions"].expand
     assert entries["questions"].children[0].label == "final_approval=ship-1"
+    assert not entries["questions"].children[0].expand  # 每題一列；內容很長的題目不佔滿畫面
     assert loaded.note.startswith("[待主 agent 回答] repo-a · 推導 ")
 
 
@@ -412,10 +486,34 @@ def test_job_detail_shows_the_whole_inspect_reply() -> None:
     with _session(**_job_state(detail)) as session:
         jobs = _by_key(load_claim(session, "claim-a").entries)["jobs"]
         loaded = jobs.children[0].load(session)
-    assert loaded.note == "build · builder · codex/m-1 · launched"
+    assert loaded.note == "completed · build · builder · codex/m-1 · launched"
     assert _document(loaded) == detail
     entries = _by_key(loaded.entries)
     assert [entry.key for entry in loaded.entries] == ["", *detail]
     assert _row(entries["usage"]) == "用量 usage  input_tokens=1000 · output_tokens=20"
     assert _row(_by_key(entries["trace"].children)["selected"]) == "selected  codex/m-1"
     assert json.loads(entries["results"].children[0].text()) == detail["results"][0]
+
+
+@pytest.mark.parametrize(
+    ("results", "outcome"),
+    [
+        ([{"outcome": {"completed": {"payload": "x"}}, "terminal_exit": 0}], "completed · "),
+        ([{"outcome": {"failed": "output_invalid"}, "terminal_exit": 1}], "failed: output_invalid · exit 1 · "),
+        ([{"outcome": {"failed": "timeout"}}], "failed: timeout · "),
+        # 同一個 attempt 有多筆時看最後一筆；認不得的變體照樣列出。
+        ([{"outcome": {"failed": "timeout"}}, {"outcome": {"completed": {}}}], "completed · "),
+        ([{"outcome": {"future": {"x": 1}}}], 'future: {"x":1} · '),
+        ([{"result_seq": 1}], "unknown · "),
+        ([], ""),
+        (["?"], ""),
+    ],
+)
+def test_job_row_starts_with_how_the_job_ended(results, outcome) -> None:
+    """失敗與成功的 job 都是 terminal；放在最前面，窄面板才看得到。"""
+    detail = job_inspect("claim-a", "job-1", 1, stage="build", persona="builder", harness="codex", model="m-1")
+    detail["job"]["state"] = {"terminal": {"collected": True}}
+    detail["results"] = results
+    with _session(**_job_state(detail)) as session:
+        jobs = _by_key(load_claim(session, "claim-a").entries)["jobs"]
+        assert jobs.children[0].load(session).note == f"{outcome}build · builder · codex/m-1 · terminal"

@@ -260,21 +260,23 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             section = await self._expand(pilot, tree, 3)
             self.assertRegex(str(section.label), r"^未結案 claim  1 件（Core 計數 2） · 取得 ")
             (claim,) = section.children
-            self.assertRegex(str(claim.label), r"^claim-a  \[執行中\] repo-a · 推導 \w+前$")
+            self.assertRegex(str(claim.label), r"^claim-a  \[執行中\] repo-a · 推導 [-\d]+ [:\d]+$")
             await self._enter(pilot, tree, claim)
-            self.assertRegex(str(claim.label), r"^claim-a  \[執行中\] repo-a · 推導 \w+前 · 取得 ")
+            self.assertRegex(str(claim.label), r"^claim-a  \[執行中\] repo-a · 推導 [-\d]+ [:\d]+ · 取得 ")
             jobs = self._child(claim, "jobs")
             self.assertTrue(jobs.is_expanded)
             job = await self._enter(pilot, tree, jobs.children[0])
-            self.assertIn("build · builder · codex/m-1 · launched", str(job.label))
+            self.assertIn("completed · build · builder · codex/m-1 · launched", str(job.label))
             self.assertEqual(
                 [child.data.key for child in job.children if child.data.key in ("results", "usage", "trace")],
                 ["results", "usage", "trace"],
             )
-            results = self._child(job, "results")
-            results.expand()
+            node = self._child(job, "results")
+            for key in ("0", "outcome", "completed", "payload"):
+                node.expand()
+                node = self._child(node, key)
             await pilot.pause()
-            tree.select_node(results.children[0])
+            tree.select_node(node)
             await pilot.press("enter")
             await pilot.pause()
             viewer = self.app.screen
@@ -471,6 +473,30 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(row.rstrip().endswith("…"), row)
                     self.assertNotIn("\x1b", "".join(lines))
                     self.assertIsNone(self.app._exception)
+
+    async def test_long_ids_are_shortened_in_the_middle_so_the_marks_stay_readable(self) -> None:
+        name = "issue-43-" + "very-long-" * 4 + "round-2"
+        blocked = {"actions": [], "blocked_reasons": [{"retry_exhausted": "build"}]}
+        self._use(
+            claims=[claim_status(name, rendered=blocked), claim_status("issue-44", rendered=blocked)],
+            closures=[closure_view(name, 1, closure={"reject": {"reason": "x", "decided_by": "cancel-1"}})],
+            queue=[[name, {"final_approval": "ship-1"}]],
+        )
+        for width, shown in ((68, "issue-43-v…g-round-2"), (160, name)):
+            with self.subTest(width=width):
+                self.app = make_app()
+                self.app.jobs_poller.client = ThalaMonitorClient(self.server.path)
+                async with self.app.run_test(size=(width, 40)) as pilot:
+                    tree = await self._open(pilot)
+                    for index in (2, 3, 4):
+                        await self._expand(pilot, tree, index)
+                    question, waiting, idle, closed = [
+                        line for line in self._screen_lines(tree) if "issue-4" in line
+                    ]
+                    self.assertIn("  final_approval=ship-1", question)
+                    self.assertIn(f"▶ {shown}  [待主 agent 回答] [需 cancel ", waiting)
+                    self.assertIn("▶ issue-44  [需 cancel 或調整授權] ", idle)
+                    self.assertIn(f"▶ {shown}  [已結案（cancel）] ", closed)
 
     # -- 全文 -----------------------------------------------------------------
 

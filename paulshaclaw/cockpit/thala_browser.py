@@ -15,6 +15,7 @@ from typing import Callable
 
 from paulshaclaw.thala.monitor import MonitorSession, ThalaMonitorClient
 
+from .jobs_panel import _display_width, _ellipsize_middle
 from .thala_entries import SECTIONS, Entry, Loaded, claim_entry, clean_line, clean_text, error_text
 
 try:
@@ -34,6 +35,8 @@ QUERY_DEADLINE_SECONDS = 5.0
 #: 同時進行的查詢數。重查一節會連帶重查底下所有展開的節點；Thala 每個 socket 只收 32 條連線，
 #: 而且每次 status 都要重讀全部快照。
 MAX_QUERIES = 4
+#: claim 識別碼縮短的下限：68 欄的終端仍放得下最長的標記。
+CLAIM_MIN_WIDTH = 20
 #: 全文每次載入的字數；一次載入數 MB 會讓 UI 停住好幾秒。
 TEXT_CHUNK = 256 * 1024
 #: TextArea 每次重畫都要處理整個實體行，單行十幾萬字時每按一鍵要等近一秒，所以過長的行先折開。
@@ -77,6 +80,14 @@ if _HAS_TEXTUAL:
             while parent is not None and not parent.is_root:
                 width -= self.guide_depth
                 parent = parent.parent
+            if node.data is not None and node.data.is_claim:
+                name = clean_line(node.data.label)
+                room = _display_width(name) + width - text.cell_len
+                short = _ellipsize_middle(name, max(room, CLAIM_MIN_WIDTH))
+                if short != name:
+                    head, _, tail = short.partition("…")
+                    at = text.plain.index(name)
+                    text = Text.assemble(text[: at + len(head)], ("…", style), text[at + len(name) - len(tail) :])
             text.truncate(max(width, 1), overflow="ellipsis")
             return text
 
