@@ -242,3 +242,36 @@ class JobsScrollingTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
 
             self.assertGreater(jobs.scroll_offset.y, 0)
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class StatusCardLiteralTextTests(unittest.IsolatedAsyncioTestCase):
+    """`m` 狀態卡原樣顯示 thala 文字：方括號不是 rich markup（終審 #5）。"""
+
+    async def _open_card(self, pilot, app) -> str:
+        await pilot.press("m")
+        await pilot.pause()
+        return self._card_text(app)
+
+    @staticmethod
+    def _card_text(app) -> str:
+        return str(app.screen.query_one("#manager-modal").renderable)
+
+    async def test_view_stale_mark_is_visible_on_the_card(self) -> None:
+        app = make_app(jobs_view=jobs_view_from([claim_status("claim-stale", view_stale=True)]))
+        async with app.run_test(size=(100, 40)) as pilot:
+            text = await self._open_card(pilot, app)
+            self.assertIn("- claim-stale [view 落後] ", text)
+
+    async def test_bracketed_reason_neither_disappears_nor_crashes(self) -> None:
+        def view(reason: str):
+            return jobs_view_from([claim_status("claim-a", rendered={"actions": [reason]})])
+
+        app = make_app(jobs_view=view("等待 [review] 完成 [/x]"))
+        async with app.run_test(size=(100, 40)) as pilot:
+            text = await self._open_card(pilot, app)
+            self.assertIn("↳ 等待 [review] 完成 [/x]", text)
+            # 開著時更新內容（update 路徑）同樣原樣顯示。
+            app.jobs_poller.view = view("改成 [build] 失敗 [/y]")
+            app._refresh_manager_panel()
+            self.assertIn("↳ 改成 [build] 失敗 [/y]", self._card_text(app))

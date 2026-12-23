@@ -45,7 +45,8 @@ class ManagerModal(ModalScreen[None]):
             pass
 
     def compose(self) -> ComposeResult:
-        card = Static(self.status_text, id="manager-modal")
+        # thala 的文字與標記含方括號（例如「[view 落後]」）：原樣顯示，不當 rich markup 解析。
+        card = Static(self.status_text, id="manager-modal", markup=False)
         try:
             card.border_title = "🦞 Cockpit · Thala"
             card.border_subtitle = "esc 關閉"
