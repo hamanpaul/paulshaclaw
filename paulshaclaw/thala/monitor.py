@@ -23,7 +23,7 @@ import os
 import socket
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping
 
 #: client 送出的最高協定版本（thala 要求完全相等；M6 以 3 為準）。
@@ -413,6 +413,8 @@ class StatusSnapshot:
     claims: tuple[ClaimStatus, ...]
     runtime: RuntimeSummary
     degraded: bool
+    #: 收到這份回覆的時間（本機時鐘）；推導時間與 Core tick 的新舊以它計。
+    received_unix: float | None = None
 
     @classmethod
     def parse(cls, value: object) -> "StatusSnapshot":
@@ -718,7 +720,8 @@ class MonitorSession:
         return RuntimeSummary.parse(self.request({"query": "runtime_status"}, "runtime_status"))
 
     def status(self, claim: str | None = None) -> StatusSnapshot:
-        return StatusSnapshot.parse(self.request({"query": "status", "claim": claim}, "status"))
+        snapshot = StatusSnapshot.parse(self.request({"query": "status", "claim": claim}, "status"))
+        return replace(snapshot, received_unix=time.time())
 
     def decision_queue(self) -> tuple[DecisionItem, ...]:
         body = self.request({"query": "decision_queue"}, "decision_queue")

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Mapping
 
 from paulshaclaw.thala.monitor import (
@@ -83,6 +83,7 @@ class ClaimView:
     closed: bool
     closure_label: str
     derived_unix: int | None
+    #: 到取得（或 ``JobsView.with_ages_at`` 指定）的時間為止，距離推導幾秒。
     age_seconds: int | None
     projection_errors: tuple[str, ...] = ()
 
@@ -134,6 +135,15 @@ class JobsView:
     warnings: tuple[str, ...] = ()
     extra: Mapping[str, object] = field(default_factory=dict, compare=False, repr=False)
 
+    def with_ages_at(self, now: float) -> "JobsView":
+        """以 ``now`` 重算推導時間：同一份結果到下次輪詢前會重畫很多次，不能停在取得當下。"""
+        return replace(
+            self,
+            claims=tuple(
+                replace(claim, age_seconds=_age_seconds(claim.derived_unix, now)) for claim in self.claims
+            ),
+        )
+
     @property
     def available(self) -> bool:
         return self.state == STATE_OK
@@ -162,6 +172,10 @@ class JobsView:
     @property
     def attention_count(self) -> int:
         return sum(1 for claim in self.claims if claim.needs_attention)
+
+
+def _age_seconds(derived_unix: int | None, now: float) -> int | None:
+    return None if derived_unix is None else max(int(now) - derived_unix, 0)
 
 
 def format_age(seconds: int) -> str:
@@ -243,9 +257,6 @@ def build_claim_view(
         # 結案後 thala 仍保留最後的投影（例如 done 帶著 no_legal_path）；已結案的不標記，只顯示結案標籤。
         marks.clear()
     closure_label = _closure_label(status)
-    age = None
-    if status.derived_unix is not None:
-        age = max(int(now) - status.derived_unix, 0)
     return ClaimView(
         claim=status.claim,
         marks=tuple(marks),
@@ -259,7 +270,7 @@ def build_claim_view(
         closed=closed,
         closure_label=closure_label,
         derived_unix=status.derived_unix,
-        age_seconds=age,
+        age_seconds=_age_seconds(status.derived_unix, now),
         projection_errors=tuple(
             f"{error.code}" + (f"/{error.cause_code}" if error.cause_code else "")
             for error in status.projection_errors
@@ -285,6 +296,9 @@ def build_jobs_view(
     sync_note: str = "",
     warnings: tuple[str, ...] = (),
 ) -> JobsView:
+    """``now`` 預設為收到 status 的時間，不是整輪（含補查 inspect）結束的時間。"""
+    if now is None:
+        now = snapshot.received_unix
     current = time.time() if now is None else now
     details = details or {}
     # thala 的 decision queue 會留著已撤回 claim 結案前的詢問；已結案的不算待回答。

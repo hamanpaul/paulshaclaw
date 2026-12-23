@@ -472,7 +472,7 @@ class CockpitApp(App[None]):
         self.push_screen(HelpModal(self.BINDINGS))
 
     def _thala_status_text(self) -> str:
-        return format_status_text(self.jobs_poller.latest())
+        return format_status_text(self.jobs_poller.latest().with_ages_at(time.time()))
 
     def action_manager_panel(self) -> None:
         """`m`：顯示 thala 狀態摘要（讀 poller 的最新結果，不在 UI 執行緒查詢）。"""
@@ -670,7 +670,8 @@ class CockpitApp(App[None]):
             pass
         self._set_border(jobs_widget, title, subtitle)
         if view.available and view.claims:
-            jobs_widget.set_nodes(lambda width: build_claim_nodes(view, width))
+            # 推導時間在重畫當下重算；view 到下一輪輪詢前是同一份。
+            jobs_widget.set_nodes(lambda width: build_claim_nodes(view.with_ages_at(time.time()), width))
             return
         message, color = jobs_message(view)
         jobs_widget.set_message(message, color)

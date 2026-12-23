@@ -10,7 +10,6 @@ from __future__ import annotations
 import math
 import os
 import threading
-import time
 from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
@@ -221,13 +220,11 @@ class ThalaJobsPoller:
         store: CursorStoreLike | None = None,
         interval: float = DEFAULT_INTERVAL_SECONDS,
         max_inspects: int = DEFAULT_MAX_INSPECTS,
-        clock: Callable[[], float] = time.time,
         thread_factory: Callable[..., threading.Thread] = threading.Thread,
     ) -> None:
         self.client = client
         self.interval = float(interval)
         self.max_inspects = max(0, int(max_inspects))
-        self._clock = clock
         self._thread_factory = thread_factory
         self.tracker = ClaimEventTracker()
         self._store = store
@@ -376,9 +373,7 @@ class ThalaJobsPoller:
         self._invalidate(dirty, full)
         warnings = (*result.warnings, *self._inspect_jobs(session, snapshot))
         note = f"{result.mode}:{result.reason}"
-        return build_jobs_view(
-            snapshot, queue, dict(self._jobs), now=self._clock(), sync_note=note, warnings=warnings
-        )
+        return build_jobs_view(snapshot, queue, dict(self._jobs), sync_note=note, warnings=warnings)
 
     def _invalidate(self, dirty: set[str], full: bool) -> None:
         if full:

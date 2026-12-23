@@ -1137,3 +1137,33 @@ def test_slow_inspects_stop_at_the_per_poll_time_budget(monkeypatch):
         # 已補到的留在快取，下一輪接著補其餘的。
         again = poller.poll_once()
         assert sum(1 for claim in again.claims if claim.jobs[0].stage == "build") > done
+
+
+# -- 取得時間以收到 status 為準，推導時間可依重畫當下重算（終審 #3） ----------------------
+
+
+def test_fetch_time_is_when_the_status_reply_arrived_not_when_the_poll_ended():
+    state = _running_state(1)
+    with FakeMonitorServer(state) as server:
+        asked_inspect: list[float] = []
+
+        def inspect(query):
+            asked_inspect.append(time.time())
+            return {"inspect": {"job": state.jobs[("claim-0", "job-0", 1)]}}
+
+        server.overrides["inspect"] = inspect
+        poller = _poller(server)
+        for mode in ("resync", "replay"):  # 兩條取得 status 的路徑
+            before = time.time()
+            view = poller.poll_once()
+            assert view.sync_note.startswith(mode)
+            assert before <= view.fetched_unix <= asked_inspect[-1]
+            state.add_notification("job_launched", "claim-0")  # 讓下一輪再補查一次
+        assert len(asked_inspect) == 2
+
+
+def test_view_without_derived_time_keeps_missing_freshness_when_aged():
+    view = jobs_view_from([{"claim": "claim-min"}, claim_status("claim-a", derived_unix=1_000)], now=1_005)
+    aged = view.with_ages_at(1_090)
+    assert [_claim(aged, name).freshness for name in ("claim-min", "claim-a")] == [f"推導 {MISSING}", "推導 1m前"]
+    assert aged.fetched_unix == view.fetched_unix == 1_005

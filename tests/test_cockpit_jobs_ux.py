@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import time
 import unittest
 from unittest.mock import patch
 
@@ -341,3 +342,32 @@ class RefreshTickUnderModalTests(unittest.IsolatedAsyncioTestCase):
                     await pilot.pause()
                     self.assertNotIsInstance(app.screen, modal)
                     self.assertEqual([item.pane_id for item in work.children], ["%1", "%2", "%9"])
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class FreshnessAtRenderTimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ages_keep_growing_between_polls_in_the_tree_and_on_the_card(self) -> None:
+        """輪詢間隔 600 秒時同一份結果會重畫很多次；推導時間不得停在取得當下（終審 #3）。"""
+        fetched = int(time.time()) - 600
+        view = jobs_view_from([claim_status("claim-a", derived_unix=fetched - 5)], now=fetched)
+        self.assertEqual(view.claims[0].freshness, "推導 5s前")  # 取得當下
+        app = make_app(jobs_view=view)
+
+        def row() -> str:
+            return str(app.query_one("#global-jobs").root.children[0].label)
+
+        def card() -> str:
+            return str(app.screen.query_one("#manager-modal").renderable)
+
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            self.assertIn("推導 10m前", row())
+            with patch("paulshaclaw.cockpit.app.time.time", return_value=fetched + 7_200.0):
+                app._on_refresh_tick()
+                self.assertIn("推導 2h前", row())
+                app.action_manager_panel()
+                await pilot.pause()
+                self.assertIn("推導 2h前", card())
+            with patch("paulshaclaw.cockpit.app.time.time", return_value=fetched + 86_400.0):
+                app._on_refresh_tick()
+                self.assertIn("推導 1d前", card())
