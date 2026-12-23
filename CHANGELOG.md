@@ -7,6 +7,20 @@ and this project adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+需要的 Thala 版本：
+- 與先前相同，Thala 要支援 monitor 協定 3 與唯讀 consumer socket（README §E）；已發布的 Thala v0.0.1 是協定 2，連不上。
+- 看所有資料表與完整的 job 清單，另外需要唯讀查詢 `tables` 與 `table_rows`。支援協定 3 但沒有這兩個查詢的 Thala，「資料表」會顯示「此版 Thala 不支援資料表查詢，或查詢失敗」，claim 底下只列得出回覆提到的 job，其他功能照常。
+
+### Added
+- cockpit 的 Thala 瀏覽器（`m`）可以看到 Thala 資料庫的所有資料表：
+  - 新的「資料表」一節列出每張表與筆數；展開看最新的列，「載入更舊」往前翻，展開一列看所有欄位。NULL 與「未提供」（有值但 Thala 沒有傳回，例如過大或不公開的欄位）分開標示。
+  - 展開 claim 會列出它的每次 job attempt（原本只有回覆提到的）；claim 與每次 attempt 底下的「資料表」列出屬於它的資料列，包括授權、證據、決定、Git 操作與預算帳（規格列在 claim 底下）。要查哪些表由 Thala 回覆的欄名決定，Thala 新增的表不必改程式就看得到。
+
+### Fixed
+- 讀取 job 執行內容失敗時（例如輸出超過單行上限、逾時或查詢中途斷線），仍可從它底下的「資料表」看到紀錄；Thala 完全連不上時看不到。
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
