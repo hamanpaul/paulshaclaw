@@ -382,7 +382,10 @@ class CockpitApp(App[None]):
 
     def _on_refresh_tick(self) -> None:
         self._reconcile_state()
-        self._refresh_jobs_panel()
+        try:
+            self._refresh_jobs_panel()
+        except Exception:  # 計時器回呼拋例外會讓 Textual 結束 app（連帶收掉整個 operator shell）
+            pass
         self._refresh_manager_panel()
 
     def _on_sysmon_tick(self) -> None:
@@ -603,6 +606,14 @@ class CockpitApp(App[None]):
         ids.extend(pane.pane_id for pane in self.state.candidate_section)
         return tuple(ids)
 
+    def _main_widget(self, selector: str, expect_type: type):
+        """主畫面的 widget。``App.query_one`` 只查最上層 screen：`m`／`?` 等 modal 開著時
+        要改查底層 screen，否則會 NoMatches。"""
+        try:
+            return self.query_one(selector, expect_type)
+        except Exception:
+            return self.screen_stack[0].query_one(selector, expect_type)
+
     def _refresh_widgets(self) -> None:
         # ACTIVE pane 不再另設狀態條——它就是 WORK 清單首列（綠色 ● ACTIVE）；
         # 「無 active」的降級訊號改由 WORK 面板副標的琥珀 ⚠ 呈現，不再重複一條 bar。
@@ -615,7 +626,7 @@ class CockpitApp(App[None]):
         items = self._work_list_items(active)
         if items != self._last_work_items:
             self._last_work_items = items
-            work_list = self.query_one("#work-list", ListView)
+            work_list = self._main_widget("#work-list", ListView)
             work_list.clear()
             for renderable, pane_id in zip(
                 self._work_list_renderables(active), self._work_row_pane_ids(active)
@@ -641,7 +652,7 @@ class CockpitApp(App[None]):
     def _refresh_jobs_panel(self) -> None:
         # JOBS 面板是可捲動的 Tree（jobs_panel.JobsPanel）；資料來自背景 poller 的
         # 最新 JobsView（WP-C6），這裡只讀不查，thala 不可用時顯示 degraded。
-        jobs_widget = self.query_one("#global-jobs", JobsPanel)
+        jobs_widget = self._main_widget("#global-jobs", JobsPanel)
         view = self.jobs_poller.latest()
         self._last_jobs_view = view
         title, subtitle = jobs_border(view)

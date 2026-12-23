@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 try:
     from textual.app import App as _TextualApp
@@ -17,6 +18,8 @@ except Exception:  # pragma: no cover - textual 未安裝時整檔跳過
 
 from paulshaclaw.cockpit.app import CockpitApp
 from paulshaclaw.cockpit.actions import LayoutActionService
+from paulshaclaw.cockpit.help import HelpModal
+from paulshaclaw.cockpit.manager_panel import ManagerModal
 from paulshaclaw.cockpit.models import PaneRecord
 from thala_fake_monitor import StaticJobsPoller, claim_status, jobs_view_from
 
@@ -275,3 +278,66 @@ class StatusCardLiteralTextTests(unittest.IsolatedAsyncioTestCase):
             app.jobs_poller.view = view("改成 [build] 失敗 [/y]")
             app._refresh_manager_panel()
             self.assertIn("↳ 改成 [build] 失敗 [/y]", self._card_text(app))
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual not installed")
+class RefreshTickUnderModalTests(unittest.IsolatedAsyncioTestCase):
+    """`m`／`?` 開著時遇到週期刷新：cockpit 不得結束，主畫面照常更新（終審 #6）。"""
+
+    MODALS = (("m", ManagerModal), ("question_mark", HelpModal))
+
+    async def test_refresh_timer_does_not_end_the_app_while_a_modal_is_open(self) -> None:
+        for key, modal in self.MODALS:
+            with self.subTest(modal=modal.__name__):
+                app = make_app(jobs_view=_ready_group_status(2))
+                with patch("paulshaclaw.cockpit.app.REFRESH_INTERVAL_SECONDS", 0.05):
+                    async with app.run_test(size=(100, 40)) as pilot:
+                        await pilot.press(key)
+                        await pilot.pause()
+                        self.assertIsInstance(app.screen, modal)
+                        with patch.object(app, "_refresh_manager_panel") as refresh_card:
+                            await pilot.pause(0.3)
+                        self.assertTrue(app.is_running)
+                        self.assertIsNone(app._exception)
+                        self.assertIsInstance(app.screen, modal)
+                        # JOBS 之後的狀態卡刷新也有執行到。
+                        self.assertGreaterEqual(refresh_card.call_count, 1)
+
+    async def test_jobs_failure_does_not_skip_the_card_or_end_the_app(self) -> None:
+        app = make_app(jobs_view=_ready_group_status(2))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            with (
+                patch.object(app, "_refresh_jobs_panel", side_effect=RuntimeError("boom")),
+                patch.object(app, "_refresh_manager_panel") as refresh_card,
+            ):
+                app._on_refresh_tick()
+            refresh_card.assert_called_once_with()
+
+    async def test_main_screen_keeps_updating_under_a_modal(self) -> None:
+        """刷新時 modal 開著：WORK 與 JOBS 仍寫到主畫面，關閉後不會停在舊清單。"""
+        for key, modal in self.MODALS:
+            with self.subTest(modal=modal.__name__):
+                panes = [*DEFAULT_PANES]
+                app = make_app(jobs_view=_ready_group_status(2))
+                app.pane_loader = lambda *, cockpit_pane_id: tuple(panes)
+                async with app.run_test(size=(100, 40)) as pilot:
+                    await pilot.pause()
+                    work = app.query_one("#work-list")
+                    jobs = app.query_one("#global-jobs")
+                    self.assertEqual([item.pane_id for item in work.children], ["%1", "%2", "%3"])
+                    await pilot.press(key)
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, modal)
+
+                    panes[-1] = pane_record("%9", title="new", top=38, height=12)
+                    app.jobs_poller.view = _ready_group_status(5)
+                    app._on_refresh_tick()
+                    await pilot.pause()
+                    self.assertEqual(str(jobs.border_title), "JOBS · 5 open")
+                    self.assertEqual(len(jobs.root.children), 5)
+
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    self.assertNotIsInstance(app.screen, modal)
+                    self.assertEqual([item.pane_id for item in work.children], ["%1", "%2", "%9"])
