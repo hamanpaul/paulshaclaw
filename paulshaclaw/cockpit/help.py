@@ -64,8 +64,9 @@ class HelpModal(ModalScreen[None]):
                 "swap 前自動復原。",
                 "JOBS 以 claim 為中心，資料來自 thala monitor 的唯讀查詢（背景輪詢）；",
                 "展開看 job 的 stage／persona／agent_model 與 thala 給的原因。",
-                "m 開全畫面 Thala 瀏覽器：enter 展開（展開才查詢）或看全文，",
-                "  r 重查該節點，esc 返回。",
+                "m 開全畫面 Thala 瀏覽器：執行環境、診斷、待回答、全部 claim 與 job；",
+                "  JOBS 游標停在 claim 上時直接開到該 claim。enter 展開（展開才查詢）",
+                "  或看全文，r 重查該節點，esc 返回。",
                 "t（舊 manager tick）已停用、不送任何請求。",
                 "active slot 不會用其他 session 的相同幾何來猜測。",
             ]
