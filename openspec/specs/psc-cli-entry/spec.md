@@ -1,7 +1,7 @@
 # psc-cli-entry Specification
 
 ## Purpose
-TBD - created by archiving change p2-usability-phase0. Update Purpose after archive.
+定義 `psc` 指令的行為與套件版號的一致性：不帶參數時啟動 operator shell，已退役的子命令只提供指引，不再轉發到其他平面。
 
 ## Requirements
 

@@ -24,7 +24,11 @@ The Stage 11 cockpit SHALL display a flat work list rather than grouping panes b
 ### Requirement: Work panes identify foreground coding agents
 Stage 11 cockpit SHALL 在 candidate 與 active slot 的共用摘要中，以 `[claude]`、`[codex]`、`[copilot]`、`[pi]`、`[agy]` 前綴識別前景 agent。摘要 SHALL 保留可用的 pane title（包含 Claude 原有任務圖示）；title 為空或 hostname 時使用 cwd basename，cwd 亦缺失時只顯示 badge。相同 badge 已在 title 開頭時 MUST NOT 重複加上。
 
-tmux command 直接為 agent 時 SHALL 可直接識別；shell 或 interpreter wrapper 下 SHALL 從同一 tty、`pgid == tpgid > 0` 的行程辨識 agent executable 或已知 Node CLI entrypoint。背景行程、未綁 tty 的行程、參數中僅提及 agent 的非 agent 命令 MUST NOT 產生 badge。偵測 SHALL 使用與 minicom 共用的單次、1 秒 timeout process scan；查詢失敗 MUST 保留 title／cwd／command fallback 與 tmux 直接回報的 agent 身份，不阻止 refresh。
+tmux command 直接為 agent 時 SHALL 可直接識別；shell 或 interpreter wrapper 下 SHALL 從同一 tty、`pgid == tpgid > 0` 的行程辨識 agent executable 或已知 Node CLI entrypoint。背景行程、未綁 tty 的行程、參數中僅提及 agent 的非 agent 命令 MUST NOT 產生 badge。
+
+#### Scenario: 共用掃描與查詢失敗時的 fallback
+- **WHEN** cockpit 掃描行程以識別前景 agent
+- **THEN** 偵測 SHALL 使用與 minicom 共用的單次、1 秒 timeout process scan；查詢失敗 MUST 保留 title／cwd／command fallback 與 tmux 直接回報的 agent 身份，不阻止 refresh。
 
 #### Scenario: Wrapped foreground agent keeps identity
 - **WHEN** pane command 為 `node`，title 是 hostname，cwd 為 `/projects/repo`，該 tty 的前景 process group 包含 Copilot CLI entrypoint
@@ -60,7 +64,15 @@ The Stage 11 cockpit SHALL list every pane in the cockpit session that is neithe
 - **THEN** the candidate section MUST include `%2` and `%3` sorted by `(session_name, window_index, pane_id)` and MUST NOT include `%7`
 
 ### Requirement: Enter swaps selected pane with active slot across sessions
-The Stage 11 cockpit SHALL provide exactly two equivalent swap triggers: pressing `Enter` on a selected candidate, and double-clicking a candidate row (see the double-click requirement). Both triggers MUST route through the same activation sequence: restore-before-swap pre-step (see the restore requirement), then the existing layout action service swap with the selected pane ID and active-slot pane ID, then a rebuild of cockpit state from a fresh tmux scan. Candidates are scoped to the cockpit session（見 candidate-section requirement）；the swap mechanism itself remains session-agnostic（pane id 定址）. The keyboard path MUST have a single action authority: the work-list widget's own `enter` binding delegates to the app swap action, and the app MUST NOT keep a duplicate `on_key` enter special-case.
+The Stage 11 cockpit SHALL provide exactly two equivalent swap triggers: pressing `Enter` on a selected candidate, and double-clicking a candidate row (see the double-click requirement). Both triggers MUST route through the same activation sequence: restore-before-swap pre-step (see the restore requirement), then the existing layout action service swap with the selected pane ID and active-slot pane ID, then a rebuild of cockpit state from a fresh tmux scan.
+
+#### Scenario: Candidate scope and pane addressing
+- **WHEN** the cockpit determines which panes can be swapped
+- **THEN** Candidates are scoped to the cockpit session（見 candidate-section requirement）；the swap mechanism itself remains session-agnostic（pane id 定址）.
+
+#### Scenario: Keyboard path has a single action authority
+- **WHEN** the work list handles the `enter` key
+- **THEN** The keyboard path MUST have a single action authority: the work-list widget's own `enter` binding delegates to the app swap action, and the app MUST NOT keep a duplicate `on_key` enter special-case.
 
 #### Scenario: Selected candidate swaps into active slot
 - **WHEN** the active slot is `%4`, the selected candidate is `%12`（cockpit session）, and the operator presses `Enter`
@@ -93,9 +105,13 @@ The Stage 11 cockpit SHALL provide short descriptions for visible bindings in th
 ### Requirement: Work list identifies minicom panes even under a wrapper process
 The Stage 11 cockpit SHALL label a pane that is running `minicom` by its serial console identity (e.g. `minicom COM0`) even when `minicom` was launched indirectly through a wrapper process, such that tmux reports the pane's current command as a shell (`bash`/`sh`/`zsh`/`dash`/`ash`/`fish`) rather than `minicom`.
 
-When a pane has no usable title (empty, or equal to the host short name) and its tmux command is a shell, the cockpit SHALL attempt tty-based minicom detection (scanning the pane's tty for a `minicom` process and reading its COM port from its arguments) and, when a minicom process is found, SHALL use the derived `minicom COMx` label. When no minicom process is found on that tty, the cockpit SHALL fall back to the existing current-path (cwd basename) label. Panes whose tmux command is already `minicom` MUST keep their existing direct detection behavior unchanged.
+#### Scenario: Shell pane without a usable title
+- **WHEN** the cockpit derives the label of a pane
+- **THEN** When a pane has no usable title (empty, or equal to the host short name) and its tmux command is a shell, the cockpit SHALL attempt tty-based minicom detection (scanning the pane's tty for a `minicom` process and reading its COM port from its arguments) and, when a minicom process is found, SHALL use the derived `minicom COMx` label. When no minicom process is found on that tty, the cockpit SHALL fall back to the existing current-path (cwd basename) label. Panes whose tmux command is already `minicom` MUST keep their existing direct detection behavior unchanged.
 
-Detection MUST identify the minicom **binary** (the process whose command name is `minicom`), not any process whose arguments merely contain the substring `minicom`; a benign process such as `man minicom` or an editor opening a `serialwrap-minicom` script MUST NOT be labeled as a minicom session. The per-refresh scan MUST be bounded — the cockpit MUST NOT issue an unbounded, per-pane process query on every refresh — and MUST fail soft (a slow, absent, or undecodable process query yields no label rather than blocking or raising).
+#### Scenario: Detection matches the binary and stays bounded
+- **WHEN** the cockpit scans processes for `minicom`
+- **THEN** Detection MUST identify the minicom **binary** (the process whose command name is `minicom`), not any process whose arguments merely contain the substring `minicom`; a benign process such as `man minicom` or an editor opening a `serialwrap-minicom` script MUST NOT be labeled as a minicom session. The per-refresh scan MUST be bounded — the cockpit MUST NOT issue an unbounded, per-pane process query on every refresh — and MUST fail soft (a slow, absent, or undecodable process query yields no label rather than blocking or raising).
 
 #### Scenario: Wrapped minicom pane is labeled by its COM port
 - **WHEN** a candidate pane has an empty title, its tmux `pane_current_command` is `bash` (a `serialwrap-minicom` wrapper), and a `minicom` process bound to `COM0` is running on that pane's tty
@@ -125,7 +141,11 @@ The Stage 11 cockpit SHALL render, top to bottom: brand banner, WORK pane list, 
 - **THEN** the WORK list MUST retain at least 5 rows and the JOBS panel MUST be clipped from the bottom first
 
 ### Requirement: Double-click on a work-list candidate triggers the swap action
-The Stage 11 cockpit SHALL treat two `ListView.Selected` events on the same candidate `pane_id` within 0.4 seconds as a double-click and MUST invoke the same swap action as `Enter`. Detection state SHALL be keyed by `pane_id`（not row index）with an injectable clock. The handler MUST ignore `Selected` events whose list view is not the work list（without touching gesture state）, and MUST treat a work-list click on the ACTIVE row or on an item without `pane_id` as gesture interruption（clearing the pending first click）. A successful swap trigger（any source）MUST clear the pending first click. The keyboard `enter` path MUST NOT emit `Selected`（the work-list widget overrides `action_select_cursor` to delegate directly to the swap action）.
+The Stage 11 cockpit SHALL treat two `ListView.Selected` events on the same candidate `pane_id` within 0.4 seconds as a double-click and MUST invoke the same swap action as `Enter`. Detection state SHALL be keyed by `pane_id`（not row index）with an injectable clock. A successful swap trigger（any source）MUST clear the pending first click. The keyboard `enter` path MUST NOT emit `Selected`（the work-list widget overrides `action_select_cursor` to delegate directly to the swap action）.
+
+#### Scenario: Events that interrupt or do not belong to the gesture
+- **WHEN** the handler receives a `Selected` event
+- **THEN** The handler MUST ignore `Selected` events whose list view is not the work list（without touching gesture state）, and MUST treat a work-list click on the ACTIVE row or on an item without `pane_id` as gesture interruption（clearing the pending first click）.
 
 #### Scenario: Double-click within threshold swaps
 - **WHEN** the operator clicks candidate `%12` twice within 0.4 seconds
@@ -144,7 +164,15 @@ The Stage 11 cockpit SHALL treat two `ListView.Selected` events on the same cand
 - **THEN** the cockpit MUST NOT invoke the swap action
 
 ### Requirement: Restore-before-swap bounds pane displacement
-The Stage 11 cockpit SHALL maintain a single in-memory displacement record `(occupant_pane_id, displaced_pane_id)` and SHALL run every activation through the sequence: if a record exists and both panes are present in the latest snapshot, first swap the occupant back with the displaced pane（restore）; on restore success where the activation target equals the displaced pane, the activation is complete without a further swap; on restore failure the cockpit MUST clear the record, notify, and abort the activation without performing the main swap; if either recorded pane is absent the record is dropped silently. The main swap on success MUST set the record to the new pair; on failure the record stays cleared and the cockpit notifies. Every terminal outcome MUST be followed by a fresh tmux re-scan. The record MUST reset to empty on cockpit startup.
+The Stage 11 cockpit SHALL maintain a single in-memory displacement record `(occupant_pane_id, displaced_pane_id)` and SHALL run every activation through the sequence: if a record exists and both panes are present in the latest snapshot, first swap the occupant back with the displaced pane（restore）.
+
+#### Scenario: Outcomes of the restore pre-step
+- **WHEN** the restore pre-step is evaluated for an activation
+- **THEN** on restore success where the activation target equals the displaced pane, the activation is complete without a further swap; on restore failure the cockpit MUST clear the record, notify, and abort the activation without performing the main swap; if either recorded pane is absent the record is dropped silently.
+
+#### Scenario: Record and re-scan after an activation
+- **WHEN** an activation finishes or the cockpit starts up
+- **THEN** The main swap on success MUST set the record to the new pair; on failure the record stays cleared and the cockpit notifies. Every terminal outcome MUST be followed by a fresh tmux re-scan. The record MUST reset to empty on cockpit startup.
 
 #### Scenario: Second activation restores the first displaced pane
 - **WHEN** the operator activates `%12`（displacing `%4`）and then activates `%15`
@@ -180,8 +208,10 @@ The Stage 11 cockpit SHALL ingest JOBS data from both legacy slice-style manager
 workflow-run status plane. When a manager entry lacks `slice_id`, `id`, `name`, or `title` but carries
 `work_id` or `run_id`, the cockpit MUST still surface the row. For workflow-run rows the cockpit MUST
 preserve `repo`, `current_phase`, `run_id`, and the human-readable `blocking_reason.detail` when present.
-The cockpit SHALL continue to accept legacy `slice` entries unchanged. `status.not_claimable` entries MUST
-surface as a synthetic `未認領` phase, and a missing `not_claimable` key MUST be treated as an empty list.
+
+#### Scenario: Legacy and unclaimed entries stay supported
+- **WHEN** manager status contains legacy `slice` entries or lacks `not_claimable`
+- **THEN** The cockpit SHALL continue to accept legacy `slice` entries unchanged. `status.not_claimable` entries MUST surface as a synthetic `未認領` phase, and a missing `not_claimable` key MUST be treated as an empty list.
 
 #### Scenario: workflow-run rows without legacy identifiers are still shown
 - **WHEN** manager status `in_flight` or `attention` contains `workflow_run` entries with `work_id`,
@@ -199,9 +229,11 @@ The Stage 11 cockpit SHALL provide three JOBS grouping axes: `project`, `stage`,
 MUST cycle them in the order `project → stage → agent → project`, and the JOBS border subtitle MUST show
 `[by <axis>]` for the active axis. The project axis SHALL group by repo, the stage axis by `current_phase`,
 and the agent axis by the derived persona mapping (`claim` / `ship` → manager, `define` / `plan` → planner,
-`build` → builder, `verify` / `review` → reviewer). Group sorting MUST surface human-actionable or in-flight
-work before `claim` backlog, `recent_done`, and `未認領` rows. Expansion state MUST be preserved per axis
-within the running cockpit session.
+`build` → builder, `verify` / `review` → reviewer).
+
+#### Scenario: Sorting and expansion state across axes
+- **WHEN** the JOBS panel renders groups on any axis
+- **THEN** Group sorting MUST surface human-actionable or in-flight work before `claim` backlog, `recent_done`, and `未認領` rows. Expansion state MUST be preserved per axis within the running cockpit session.
 
 #### Scenario: operator cycles axes without losing per-axis expansion
 - **WHEN** the operator presses `g` three times while the JOBS panel is open
@@ -224,7 +256,11 @@ The Stage 11 cockpit SHALL render the JOBS border title as `JOBS · N 件` with 
 `在管線`, `待認領`, and `不可認領`. JOBS tree rows that carry actionable detail MUST keep that detail in child
 rows, but those detail rows MUST be collapsed by default to preserve the 12-line viewport. Workflow-run detail
 rows MUST show the available `next_actions` and `run_id` instead of emitting a `cortex slice-action` command
-that lacks fail-closed parameters. A `claim` row awaiting dispatch MUST state `尚未派工`.
+that lacks fail-closed parameters.
+
+#### Scenario: Claim row awaiting dispatch
+- **WHEN** a `claim` row has not been dispatched
+- **THEN** A `claim` row awaiting dispatch MUST state `尚未派工`.
 
 #### Scenario: workflow-run detail avoids invalid slice-action commands
 - **WHEN** a `workflow_run` row is `needs_human` and carries `next_actions=["retry-build","abandon"]` plus

@@ -1,7 +1,7 @@
 # env-path-facade Specification
 
 ## Purpose
-TBD - created by archiving change p2-usability-phase0. Update Purpose after archive.
+集中定義 repo、記憶、agent 狀態、設定與 worktree 根目錄的解析方式，讓所有模組以同一套順序套用 `PSC_*` 環境變數與預設路徑，並可在替換 HOME 的環境下測試。
 ## Requirements
 ### Requirement: 路徑解析 facade
 套件 SHALL 提供集中路徑 facade（`paulshaclaw/config/paths.py`）：`repo_root / memory_root / agents_root / config_root / worktree_root`，解析序為對應 `PSC_*` 環境變數優先、path-split 契約預設次之；facade 僅依賴 stdlib。

@@ -38,7 +38,12 @@ Stage 8 SHALL provide a tmux footer status command invocable as `python -m pauls
 
 ### Requirement: Provider windows and reset displays
 
-Stage 8 SHALL render Codex and Claude Code 5-hour and weekly quota windows when trusted provider data exists. The 5-hour reset display MUST use the configured timezone and `HH:MM` format. The weekly reset display MUST use a relative format such as `3d`. If trusted data is unavailable but local token or session fallback data exists, Stage 8 MAY render an estimated value only with `source_status=estimated` and the estimated footer marker. If neither trusted nor estimated data is available, the field MUST render as `--`.
+Stage 8 SHALL render Codex and Claude Code 5-hour and weekly quota windows when trusted provider data exists. The 5-hour reset display MUST use the configured timezone and `HH:MM` format. The weekly reset display MUST use a relative format such as `3d`. If trusted data is unavailable but local token or session fallback data exists, Stage 8 MAY render an estimated value only with `source_status=estimated` and the estimated footer marker.
+
+#### Scenario: No trusted or estimated data
+
+- **WHEN** the footer renders a quota window
+- **THEN** If neither trusted nor estimated data is available, the field MUST render as `--`.
 
 #### Scenario: Five-hour reset uses configured timezone
 
@@ -72,7 +77,12 @@ Stage 8 SHALL load Copilot accounts from configuration. Runtime behavior MUST su
 
 ### Requirement: Copilot online usage source priority
 
-Stage 8 SHALL treat GitHub Copilot account usage as account-level data, not host-local data. For personal accounts, the adapter MUST prefer GitHub user billing premium request usage reports. For company-managed accounts, the adapter MUST prefer configured organization or enterprise billing/report sources. Local Copilot session logs MAY be used only as fallback, MUST be bounded to the current billing month when deriving current-month request usage, and MUST be marked as `local_observed` with estimated provider status.
+Stage 8 SHALL treat GitHub Copilot account usage as account-level data, not host-local data. For personal accounts, the adapter MUST prefer GitHub user billing premium request usage reports. For company-managed accounts, the adapter MUST prefer configured organization or enterprise billing/report sources.
+
+#### Scenario: Local session logs are a bounded fallback
+
+- **WHEN** the adapter considers local Copilot session logs
+- **THEN** Local Copilot session logs MAY be used only as fallback, MUST be bounded to the current billing month when deriving current-month request usage, and MUST be marked as `local_observed` with estimated provider status.
 
 #### Scenario: Personal account uses user billing source
 

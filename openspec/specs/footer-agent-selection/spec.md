@@ -1,7 +1,7 @@
 # footer-agent-selection Specification
 
 ## Purpose
-TBD - created by archiving change footer-agent-selection. Update Purpose after archive.
+把 footer agent 選擇功能的驗收依據指向 `docs/superpowers/specs/footer-agent-selection-spec.md`，讓實作、verify 與 review 使用同一份需求來源。
 ## Requirements
 ### Requirement: 依 canonical superpowers 規格驗收
 

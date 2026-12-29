@@ -1,7 +1,7 @@
 # stage1-core-runtime Specification
 
 ## Purpose
-TBD - created by archiving change stage1-baseline. Update Purpose after archive.
+Define the operator shell core: configuration loading, the daemon command registry, the Telegram listener with its authorization and identity checks, the managed tmate session, and the local integrated startup.
 
 ## Requirements
 
@@ -91,7 +91,12 @@ The Telegram listener SHALL require `PSC_TELEGRAM_BOT_TOKEN` from the environmen
 
 ### Requirement: Local integrated startup includes Telegram service
 
-The repository SHALL provide `scripts/start.sh` as a local integrated startup script that launches the Telegram listener (when configured) and the other operator-shell services in the background, then runs the cockpit TUI. It MUST NOT install, detect, or start any orchestration-plane service. When the cockpit exits normally, receives Ctrl+C, or the script receives TERM, the script MUST terminate and wait for every background service it started. Telegram listener logs MUST be written to `~/.agents/log/telegram.log`.
+The repository SHALL provide `scripts/start.sh` as a local integrated startup script that launches the Telegram listener (when configured) and the other operator-shell services in the background, then runs the cockpit TUI. It MUST NOT install, detect, or start any orchestration-plane service. When the cockpit exits normally, receives Ctrl+C, or the script receives TERM, the script MUST terminate and wait for every background service it started.
+
+#### Scenario: Telegram listener log location
+
+- **WHEN** `scripts/start.sh` starts the Telegram listener
+- **THEN** Telegram listener logs MUST be written to `~/.agents/log/telegram.log`.
 
 #### Scenario: Ctrl+C terminates background services
 
@@ -132,7 +137,12 @@ The repository SHALL provide `config/paulshaclaw-stage1.sample.json` as a loadab
 
 ### Requirement: Smoke test harness
 
-Stage 1 SHALL ship a smoke test suite at `tests/test_stage1_smoke.py` that collectively exercises: config loader happy path, config loader env fallback, config loader missing-field rejection, daemon `/status`, daemon `/dispatch <task_id>` returning the disabled reply, TUI pane listing, Telegram router authorized route, Telegram router unauthorized rejection, Telegram router invalid-command surface, CLI success path, CLI clean-error path, and CLI env-config path. All cases MUST be executable via `python -m unittest discover -s tests` and MUST exit with zero failures.
+Stage 1 SHALL ship a smoke test suite at `tests/test_stage1_smoke.py` that collectively exercises: config loader happy path, config loader env fallback, config loader missing-field rejection, daemon `/status`, daemon `/dispatch <task_id>` returning the disabled reply, TUI pane listing, Telegram router authorized route, Telegram router unauthorized rejection, Telegram router invalid-command surface, CLI success path, CLI clean-error path, and CLI env-config path.
+
+#### Scenario: Smoke cases run through unittest discovery
+
+- **WHEN** the Stage 1 smoke cases are executed
+- **THEN** All cases MUST be executable via `python -m unittest discover -s tests` and MUST exit with zero failures.
 
 #### Scenario: Smoke suite passes on merged main
 
@@ -141,7 +151,12 @@ Stage 1 SHALL ship a smoke test suite at `tests/test_stage1_smoke.py` that colle
 
 ### Requirement: Runtime command registry
 
-The Stage 1 daemon SHALL load runtime command metadata from `paulshaclaw/core/commands.json`. The registry MUST declare `/help`, `/status`, `/dispatch`, and `/tmate` with non-empty `usage`, `summary`, `telegram_menu`, and `func_call` metadata. The daemon MUST dispatch commands through the registry while preserving existing `/status` and `/dispatch` behavior. Invalid registry JSON, duplicate command names, unsupported `func_call.type`, unknown Python handler targets, invalid shell argv definitions, or invalid Telegram menu metadata MUST fail before command polling starts.
+The Stage 1 daemon SHALL load runtime command metadata from `paulshaclaw/core/commands.json`. The registry MUST declare `/help`, `/status`, `/dispatch`, and `/tmate` with non-empty `usage`, `summary`, `telegram_menu`, and `func_call` metadata. The daemon MUST dispatch commands through the registry while preserving existing `/status` and `/dispatch` behavior.
+
+#### Scenario: Malformed registry metadata is rejected
+
+- **WHEN** the daemon loads the command registry
+- **THEN** Invalid registry JSON, duplicate command names, unsupported `func_call.type`, unknown Python handler targets, invalid shell argv definitions, or invalid Telegram menu metadata MUST fail before command polling starts.
 
 #### Scenario: Registry dispatch preserves status
 
@@ -183,7 +198,12 @@ The command dispatcher SHALL support registry entries whose `func_call.type` is 
 
 ### Requirement: Telegram command menu sync
 
-The Telegram listener SHALL derive Bot API command-menu entries from registry commands whose `telegram_menu.enabled` value is true. During startup, after successful `getMe` identity validation and before long polling, the listener MUST call Telegram Bot API `setMyCommands` with the derived commands. The derived Telegram command names MUST omit the leading slash and satisfy Telegram Bot API `BotCommand.command` constraints. If `setMyCommands` fails, listener startup MUST fail closed before polling updates.
+The Telegram listener SHALL derive Bot API command-menu entries from registry commands whose `telegram_menu.enabled` value is true. During startup, after successful `getMe` identity validation and before long polling, the listener MUST call Telegram Bot API `setMyCommands` with the derived commands. If `setMyCommands` fails, listener startup MUST fail closed before polling updates.
+
+#### Scenario: Derived command names meet Bot API constraints
+
+- **WHEN** the listener derives menu entries from the registry
+- **THEN** The derived Telegram command names MUST omit the leading slash and satisfy Telegram Bot API `BotCommand.command` constraints.
 
 #### Scenario: Listener syncs commands before polling
 
@@ -197,7 +217,17 @@ The Telegram listener SHALL derive Bot API command-menu entries from registry co
 
 ### Requirement: Tmate command lifecycle
 
-The Stage 1 daemon SHALL expose `/tmate`, `/tmate status`, `/tmate start`, and `/tmate stop` through the registry dispatcher. Bare `/tmate` MUST behave as `/tmate status`. `/tmate start` MUST create or reuse one managed tmate session, return read-write and read-only SSH/Web links when links are ready, and store runtime state under `~/.agents/` rather than the repository. Managed tmate subprocesses MUST clear inherited `TMUX` from the child environment so `/tmate start` works even when PaulShiaBro itself is running inside tmux. `/tmate stop` MUST kill the managed session and clear managed state. `/tmate status` MUST report whether the managed session is stopped, pending, or running.
+The Stage 1 daemon SHALL expose `/tmate`, `/tmate status`, `/tmate start`, and `/tmate stop` through the registry dispatcher. Bare `/tmate` MUST behave as `/tmate status`. `/tmate start` MUST create or reuse one managed tmate session, return read-write and read-only SSH/Web links when links are ready, and store runtime state under `~/.agents/` rather than the repository. `/tmate stop` MUST kill the managed session and clear managed state.
+
+#### Scenario: Managed subprocess environment excludes the parent tmux
+
+- **WHEN** the daemon spawns a managed tmate subprocess
+- **THEN** Managed tmate subprocesses MUST clear inherited `TMUX` from the child environment so `/tmate start` works even when PaulShiaBro itself is running inside tmux.
+
+#### Scenario: Status reports the managed session state
+
+- **WHEN** an authorized user sends `/tmate status`
+- **THEN** `/tmate status` MUST report whether the managed session is stopped, pending, or running.
 
 #### Scenario: Bare tmate returns status
 
@@ -253,7 +283,12 @@ Stage 1 tests SHALL cover command registry loading, generated help, Telegram com
 
 ### Requirement: Daemon dispatch by task id is disabled
 
-The daemon SHALL keep the `/dispatch` command name, but `/dispatch <task_id>` is disabled since Thala M6: it MUST return a JSON object with `ok=false`, `kind="disabled"`, `entrypoint="dispatch"`, the supplied `task_id`, and a `text` explaining that dispatch is disabled. It MUST NOT create a job or a request, start a process, or contact any orchestration backend. `/dispatch %<pane> <message>` MUST still send the message to that tmux pane. A `/dispatch` without arguments MUST raise a validation error.
+The daemon SHALL keep the `/dispatch` command name, but `/dispatch <task_id>` is disabled since Thala M6: it MUST return a JSON object with `ok=false`, `kind="disabled"`, `entrypoint="dispatch"`, the supplied `task_id`, and a `text` explaining that dispatch is disabled. It MUST NOT create a job or a request, start a process, or contact any orchestration backend. `/dispatch %<pane> <message>` MUST still send the message to that tmux pane.
+
+#### Scenario: Dispatch without arguments is rejected
+
+- **WHEN** a caller invokes `/dispatch` without arguments
+- **THEN** A `/dispatch` without arguments MUST raise a validation error.
 
 #### Scenario: Dispatch by task id is disabled
 
