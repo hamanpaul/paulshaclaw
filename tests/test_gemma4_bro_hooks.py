@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from unittest import mock
 
 HOOKS = Path(__file__).resolve().parents[1] / "scripts" / "gemma4-hooks"
 
@@ -39,10 +40,14 @@ class BroInTests(unittest.TestCase):
 
 class BroOutTests(unittest.TestCase):
     def setUp(self):
-        self.bro_out = _load("bro_out")
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
+        # Stop hook 預設會 flush TMUX_PANE，測試不得讀寫操作者的佇列。
+        isolated = mock.patch.dict(os.environ, {"PSC_AGENTS_ROOT": self.tmp.name})
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        self.bro_out = _load("bro_out")
         self.sent = []
 
     def _sender(self, user_id, text):
