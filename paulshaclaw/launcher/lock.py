@@ -56,6 +56,13 @@ class TakeoverError(RuntimeError):
         self.holder = holder
 
 
+class LockUnavailableError(TakeoverError):
+    """lock 檔開不了（目錄不存在、無權限等）——是否有人持有「未知」，不是「被持有」。
+
+    繼承 TakeoverError：既有呼叫端一律仍走 fail-closed。
+    """
+
+
 class LockHeldError(RuntimeError):
     """flock 已被他人持有。"""
 
@@ -135,6 +142,28 @@ def write_holder(path: Path | str, meta: dict) -> None:
     Path(path).write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _open_lock(path: Path) -> int:
+    """開 lock 檔（不截斷：截斷要等鎖到手，否則會毀掉現任持有者 metadata）。
+
+    開不了就說明真正原因。刻意不代建目錄、也不改用 /tmp：`/run/user/<uid>` 由
+    systemd 掛 tmpfs，代建的目錄之後會被蓋掉、/tmp 則是第二個 lock 路徑，
+    兩者都會讓兩套 operator shell 並存。
+    """
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not path.parent.exists():
+            reason = (
+                f"目錄 {path.parent} 不存在；若為 /run/user/<uid>，代表 systemd 使用者 "
+                "session 尚未就緒（常見於 WSL 開機未完成），請待該目錄出現後重試"
+            )
+        else:
+            reason = exc.strerror or str(exc)
+        raise LockUnavailableError(
+            f"無法開啟 start lock（{path}）：{reason}。無法確認是否已有持有者，fail-closed"
+        ) from exc
+
+
 class HeldLock:
     """flock 持有物：取得後由路徑截斷重寫 metadata，fd 持有至行程結束。"""
 
@@ -144,8 +173,7 @@ class HeldLock:
         self._fd: int | None = None
 
     def acquire(self) -> None:
-        # O_RDWR|O_CREAT「不截斷」：截斷要等鎖到手，否則會毀掉現任持有者 metadata。
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = _open_lock(self.path)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -172,11 +200,8 @@ class HeldLock:
 
 
 def _probe_free(path: Path) -> bool:
-    """flock 探測：能取得（隨即釋放）即 free。"""
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    except OSError:
-        return False
+    """flock 探測：能取得（隨即釋放）即 free；開不了檔拋 LockUnavailableError。"""
+    fd = _open_lock(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -294,10 +319,13 @@ def takeover(
 ) -> dict:
     """「後起的為主」接管：停操作面 units → 停 flock 持有者 → 輪詢至釋放。
 
-    停不掉（逾時／metadata 無法解讀／越界 stop 目標）一律拋 `TakeoverError`
+    停不掉（逾時／metadata 無法解讀／越界 stop 目標）或 lock 檔開不了
+    （`LockUnavailableError`）一律拋 `TakeoverError`
     fail-closed——絕不盲殺、絕不兩套並存。回傳 report（dict）供呼叫端記錄。
     """
     lock_path = Path(path) if path is not None else default_lock_path()
+    # 開不了 lock 就注定起不來：先驗證，免得白白停掉既有的操作面 units。
+    os.close(_open_lock(lock_path))
     effective_runner = runner or _default_runner
     report: dict = {
         "lock": str(lock_path),
@@ -333,7 +361,10 @@ def takeover(
 
 def status(path: Path | str | None = None) -> dict:
     lock_path = Path(path) if path is not None else default_lock_path()
-    free = _probe_free(lock_path)
+    try:
+        free = _probe_free(lock_path)
+    except LockUnavailableError as exc:
+        return {"lock": str(lock_path), "held": None, "holder": None, "error": str(exc)}
     return {
         "lock": str(lock_path),
         "held": not free,
