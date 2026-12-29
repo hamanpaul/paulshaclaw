@@ -95,6 +95,7 @@ class ReplyBridgeTests(unittest.TestCase):
                 config_path=config_path,
                 secret_env_path=secret_env_path,
                 bindings_path=bindings_path,
+                message_pane_map_path=Path(tmpdir) / "pane-map.json",
                 opener=opener,
             )
 

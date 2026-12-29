@@ -5,10 +5,10 @@ jobs:
   policy:
     # Pin both the reusable workflow and the policy engine to the SAME full 40-char commit SHA.
     # Do NOT use a tag or branch ref — full SHA is required by the policy engine validation step.
-    uses: hamanpaul/paulsha-conventions/.github/workflows/reusable-policy-check.yml@9e7fabbf0b5eea9ad933fa6798764b723934a0b7  # v1.0.17
+    uses: hamanpaul/paulsha-conventions/.github/workflows/reusable-policy-check.yml@ac4ce62569c9186195ce53d7f63ed75b8bef3b86  # v1.0.20
     with:
       policy_profile: stage-driven
-      policy_version: 1.0.17
+      policy_version: 1.0.20
       # 必須傳入完整 40 字元 hex commit SHA，指向 hamanpaul/paulsha-conventions。
-      # uses: 與 policy_engine_ref 兩者必須鎖定到同一個 SHA（v1.0.17，見 RELEASES.md）。
-      policy_engine_ref: 9e7fabbf0b5eea9ad933fa6798764b723934a0b7
+      # uses: 與 policy_engine_ref 兩者必須鎖定到同一個 SHA（v1.0.20，見 RELEASES.md）。
+      policy_engine_ref: ac4ce62569c9186195ce53d7f63ed75b8bef3b86

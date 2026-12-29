@@ -370,12 +370,18 @@ class PaulShiaBroDaemon:
             pane_id, _pid = detected
 
         self._agent_pane_id = pane_id
-        # Lean tag only; the gemma4 bro hooks (UserPromptSubmit/Stop) handle the
-        # Telegram reply deterministically, so no in-prompt directive is needed.
+        # gemma4 使用收發 hook，Codex 則明確指定 bro 與來源，避免回覆廣播。
         message = f"[bro:{user_id}] {text}"
-        bro_queue.enqueue(pane_id, message)
+        codex = self._pane_current_command(pane_id) == "codex"
+        if codex:
+            message = (
+                f"[bro:{user_id}] $bro 請用 TMUX_PANE={pane_id} reply_bridge.py "
+                f"--source-user-id {user_id} 回覆。\n{text}"
+            )
+        bro_queue.enqueue(pane_id, message, codex=codex)
         result = bro_queue.flush(
             pane_id,
+            codex_only=codex,
             send=self._send_to_pane_confirmed,
             capture=self._pane_tail_text,
         )
@@ -384,6 +390,8 @@ class PaulShiaBroDaemon:
         # #88：pane 忙碌或無回應時老實回報排隊中，不再讓使用者誤以為已送達；
         # agent 下一次 Stop（結束目前回合）與下一則訊息都會再嘗試消化佇列。
         waited = int(result.pending_seconds or 0)
+        if codex:
+            return f"已排入佇列，Codex {pane_id} 尚未確認提交。請檢查選單、草稿或 history，勿重送。"
         return f"已排入佇列，pane 忙碌或尚未確認送達（已等待 {waited} 秒），agent 有空時會自動送出"
     def status_snapshot(self) -> dict[str, object]:
         return {
@@ -563,6 +571,9 @@ class PaulShiaBroDaemon:
 
     def cleanup_idle_resources(self) -> None:
         self.tmate_manager.cleanup_idle()
+        pane = self._attached_pane_id
+        if pane and bro_queue.queue_file(pane).is_file() and self._pane_current_command(pane) == "codex":
+            bro_queue.flush(pane, codex_only=True)
 
 
 def main(argv: list[str] | None = None) -> int:
