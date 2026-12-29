@@ -23,9 +23,12 @@ def append(history, text):
         stream.write(json.dumps({"text": text}) + "\n")
 
 
-def test_recap_dismissed_then_multiline_confirmed(history, monkeypatch):
+@pytest.mark.parametrize("year", ["2026", "2027"])
+def test_recap_dismissed_then_multiline_confirmed(history, monkeypatch, year):
     calls = []
-    screens = iter([RECAP + IDLE, IDLE, "› [bro:1] $bro hello\n    有看到嗎？\n\n  GPT"])
+    screens = iter([
+        RECAP.replace("2026", year) + IDLE, IDLE, "› [bro:1] $bro hello\n    有看到嗎？\n\n  GPT",
+    ])
     monkeypatch.setattr(delivery, "_screen", lambda _: next(screens))
 
     def tmux(*args, data=None):
@@ -41,7 +44,12 @@ def test_recap_dismissed_then_multiline_confirmed(history, monkeypatch):
     assert [data for _, data in calls if data] == [MESSAGE]
 
 
-@pytest.mark.parametrize("screen", ["", "› draft\n\n", "esc dismiss\n" + IDLE, "esc to interrupt\n" + IDLE])
+@pytest.mark.parametrize("screen", [
+    "", "› draft\n\n", "esc dismiss\n" + IDLE, "esc to interrupt\n" + IDLE,
+    RECAP.replace("2026", "123") + IDLE,
+    RECAP.replace("2026", "20277") + IDLE,
+    RECAP.replace("Watch now", "Other") + IDLE,
+])
 def test_no_keys_to_unready_composer(history, monkeypatch, screen):
     monkeypatch.setattr(delivery, "_screen", lambda _: screen)
     monkeypatch.setattr(delivery, "_tmux", lambda *a, **k: pytest.fail("unexpected key"))

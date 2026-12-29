@@ -34,7 +34,8 @@ def _plain(screen: str) -> str:
 def _ready(pane: str) -> bool:
     screen = _screen(pane)
     tail = [line.strip() for line in _plain(screen).splitlines()[-16:]]
-    if "Your 2026 Codex Recap" in tail and "› Watch now" in tail and any("esc dismiss" in s for s in tail):
+    is_recap = any(re.fullmatch(r"Your [0-9]{4} Codex Recap", line) for line in tail)
+    if is_recap and "› Watch now" in tail and any("esc dismiss" in s for s in tail):
         _tmux("send-keys", "-t", pane, "Escape")
         time.sleep(0.15)
         screen = _screen(pane)
