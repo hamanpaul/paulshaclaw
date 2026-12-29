@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -180,6 +181,17 @@ def test_takeover_reports_permission_error_instead_of_held(tmp_path) -> None:
     with pytest.raises(lock.LockUnavailableError) as excinfo:
         lock.takeover(lock_path, timeout=1, runner=RecordingRunner())
     assert "被持有" not in str(excinfo.value)
+
+
+def test_takeover_reports_not_a_directory_when_parent_is_a_file(tmp_path) -> None:
+    """父路徑是一般檔案（ENOTDIR）：保留系統原因，不誤說目錄不存在或 session 未就緒。"""
+    parent = tmp_path / "file"
+    parent.write_text("", encoding="utf-8")
+    with pytest.raises(lock.LockUnavailableError) as excinfo:
+        lock.takeover(parent / "start.lock", timeout=1, runner=RecordingRunner())
+    message = str(excinfo.value)
+    assert os.strerror(errno.ENOTDIR) in message
+    assert "不存在" not in message
 
 
 def test_status_reports_unopenable_lock_as_unknown_with_error(tmp_path) -> None:

@@ -152,7 +152,7 @@ def _open_lock(path: Path) -> int:
     try:
         return os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as exc:
-        if not path.parent.is_dir():
+        if isinstance(exc, FileNotFoundError) and not path.parent.exists():
             reason = (
                 f"目錄 {path.parent} 不存在；若為 /run/user/<uid>，代表 systemd 使用者 "
                 "session 尚未就緒（常見於 WSL 開機未完成），請待該目錄出現後重試"
