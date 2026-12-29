@@ -151,6 +151,53 @@ def test_takeover_fails_closed_on_held_lock_without_readable_metadata(tmp_path) 
 
 
 # ---------------------------------------------------------------------------
+# lock 檔開不了 ≠ 被持有（WSL 開機未完成時 /run/user/<uid> 還不存在）
+# ---------------------------------------------------------------------------
+
+
+def test_takeover_reports_missing_lock_dir_instead_of_held(tmp_path) -> None:
+    lock_path = tmp_path / "missing" / "start.lock"
+    runner = RecordingRunner()
+    with pytest.raises(lock.LockUnavailableError) as excinfo:
+        lock.takeover(lock_path, timeout=1, runner=runner)
+    message = str(excinfo.value)
+    assert "被持有" not in message
+    assert str(lock_path.parent) in message
+    assert "fail-closed" in message
+    # 既有呼叫端只接 TakeoverError：必須仍落在 fail-closed 路徑。
+    assert isinstance(excinfo.value, lock.TakeoverError)
+    # 不代建 runtime dir：之後掛上的 tmpfs 會蓋掉 lock 檔，破壞互斥。
+    assert not lock_path.parent.exists()
+    # 注定起不來，就不該先停掉既有的操作面 units。
+    assert runner.calls == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 無視檔案權限，測不到 EACCES 分支")
+def test_takeover_reports_permission_error_instead_of_held(tmp_path) -> None:
+    lock_path = tmp_path / "start.lock"
+    lock_path.write_text("", encoding="utf-8")
+    lock_path.chmod(0o000)
+    with pytest.raises(lock.LockUnavailableError) as excinfo:
+        lock.takeover(lock_path, timeout=1, runner=RecordingRunner())
+    assert "被持有" not in str(excinfo.value)
+
+
+def test_status_reports_unopenable_lock_as_unknown_with_error(tmp_path) -> None:
+    lock_path = tmp_path / "missing" / "start.lock"
+    payload = lock.status(lock_path)
+    assert payload["held"] is None
+    assert payload["holder"] is None
+    assert str(lock_path.parent) in payload["error"]
+
+
+def test_held_lock_acquire_raises_unavailable_when_dir_missing(tmp_path) -> None:
+    held = lock.HeldLock(tmp_path / "missing" / "start.lock", {})
+    with pytest.raises(lock.LockUnavailableError):
+        held.acquire()
+    assert held.held is False
+
+
+# ---------------------------------------------------------------------------
 # HeldLock
 # ---------------------------------------------------------------------------
 

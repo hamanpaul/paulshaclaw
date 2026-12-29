@@ -438,6 +438,10 @@ lock 檔：`paulshaclaw-start.lock`，路徑解析順序 `PSC_START_LOCK` >
 
 - **flock 為活性真相**：kernel flock 才代表有人活著持有；crash 殘留的 stale
   檔案會被正確判為 free。
+- **lock 檔開不了 ≠ 被持有**：目錄不存在（例如 WSL 開機未完成、`/run/user/<uid>`
+  尚未建立）或無權限時，持有狀態為「未知」——`paulshaclaw status` 的 `held` 為
+  `null` 並附 `error`；啟動則 fail-closed 並印出真正原因。不代建目錄、也不改用
+  `/tmp`，以免出現第二個 lock 路徑而兩套並存。
 - 檔內 metadata（單行 JSON，schema v1）只用於辨識持有者與停法：
 
 ```json
@@ -452,6 +456,7 @@ lock 檔：`paulshaclaw-start.lock`，路徑解析順序 `PSC_START_LOCK` >
 
 ### 9.3 接管流程與 fail-closed 條款
 
+0. 確認 lock 檔開得了；開不了即 **fail-closed**，不停任何 unit。
 1. 停操作面 units：僅 `<operator-instance>-cost.service` / `-telegram.service`
    （instance 取 `PSC_OPERATOR_INSTANCE`，預設 `paulshaclaw`；白名單建構）。
 2. flock 探測：free 即直接取鎖；被持有則讀 metadata——**unreadable / corrupt

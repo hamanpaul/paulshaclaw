@@ -283,6 +283,9 @@ def run(*, no_cockpit: bool = False) -> int:
         if no_cockpit:
             return supervisor.wait_forever()
         return supervisor.run_cockpit()
+    except lock_mod.LockUnavailableError as exc:
+        print(f"啟動失敗（fail-closed，不啟動）：{exc}", file=sys.stderr)
+        return 1
     except lock_mod.TakeoverError as exc:
         print(f"接管既有 operator shell 失敗（fail-closed，不啟動）：{exc}", file=sys.stderr)
         return 1

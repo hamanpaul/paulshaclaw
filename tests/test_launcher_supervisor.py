@@ -121,6 +121,22 @@ def test_run_fails_closed_without_cockpit_when_telegram_is_not_ready(
     assert "telegram listener exited before ready" in capsys.readouterr().err
 
 
+def test_run_reports_unopenable_start_lock_without_claiming_a_holder(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """XDG_RUNTIME_DIR 已設但目錄不存在（WSL 開機未完成）：說明真因，不誤稱有持有者。"""
+    monkeypatch.setenv("PSC_AGENTS_ROOT", str(tmp_path / "agents"))
+    monkeypatch.delenv("PSC_START_LOCK", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "missing"))
+
+    assert supervisor.run() == 1
+
+    err = capsys.readouterr().err
+    assert str(tmp_path / "missing") in err
+    assert "被持有" not in err
+    assert "接管既有" not in err
+
+
 def test_run_starts_cockpit_when_dream_and_cost_exit_early(tmp_path: Path, monkeypatch, capsys) -> None:
     """README §A：dream／cost 提早退出不擋啟動、不印警告，只看得到各自的 log。"""
     _stub_startup(monkeypatch, tmp_path)
