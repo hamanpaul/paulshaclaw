@@ -307,6 +307,8 @@ def test_operator_python_ignores_legacy_console_script_shebang(tmp_path: Path) -
     legacy_cli.parent.mkdir(parents=True, exist_ok=True)
     legacy_cli.write_text(f"#!{pipx_python}\nexit 0\n", encoding="utf-8")
     legacy_cli.chmod(legacy_cli.stat().st_mode | stat.S_IXUSR)
+    # 擋住真機的 /usr/bin/python3：它若裝了 textual 就會被選中，測試結果變成看機器。
+    _write_fake_python(bin_dir / "python3", textual=False)
 
     completed = _run_resolver(repo, bin_dir)
 
