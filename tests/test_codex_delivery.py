@@ -6,7 +6,7 @@ from paulshaclaw.core import bro_queue, codex_delivery as delivery
 
 
 IDLE = "› \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT"
-RECAP = "  Your 2026 Codex Recap\n› Watch now\n  enter select · esc dismiss\n"
+RECAP = "  Your 2026 Codex Recap     \n› Watch now   \n  enter select · esc dismiss\n"
 MESSAGE = "[bro:1] $bro hello\n  有看到嗎？"
 
 
