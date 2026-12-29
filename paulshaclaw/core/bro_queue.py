@@ -13,7 +13,9 @@ busy-idle 偵測本身刻意不做：對現場 tmux pane 實測過，claude/gemm
 截圖上經常無法可靠分辨。把這種猜測包裝成「偵測到 busy」只會製造假安全感，比不做
 還糟——因此改用「送出後驗證有沒有出現」取代「送出前猜測忙不忙」。
 
-驗證機制的邊界（實測結論，別誤讀成「保證恰好一次」）：
+Codex 另走 codex_delivery，以 history 新增的提交紀錄驗收，未決時只查紀錄。
+
+其他 pane 驗證機制的邊界（實測結論，別誤讀成「保證恰好一次」）：
 
 - shell pane 送出後文字會 echo，**忙碌中送出也驗得到**，且忙完真的只執行一次
   （實測：`sleep` 執行中 send-keys → `delivered=1`，sleep 結束後訊息被執行一次）。
@@ -36,6 +38,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from paulshaclaw.config import paths
+from paulshaclaw.core import codex_delivery
 
 
 def queue_file(pane_id: str) -> Path:
@@ -83,12 +86,14 @@ def _write_entries(path: Path, entries: list[dict[str, object]]) -> None:
     )
 
 
-def enqueue(pane_id: str, message: str) -> Path:
+def enqueue(pane_id: str, message: str, *, codex: bool = False) -> Path:
     """把訊息接到 pane 佇列尾端；回傳佇列檔路徑供呼叫端記錄／除錯。"""
     with _locked(pane_id):
         path = queue_file(pane_id)
         entries = _read_entries(path)
         entries.append({"message": message, "queued_at": time.time()})
+        if codex:
+            entries[-1]["codex"] = True
         _write_entries(path, entries)
     return path
 
@@ -138,6 +143,7 @@ def flush(
     pane_id: str,
     *,
     max_attempts: int = 1,
+    codex_only: bool = False,
     send: Callable[[str, str], bool] = _default_send,
     capture: Callable[[str], str] = _default_capture,
     confirm_timeout: float = 0.25,
@@ -158,6 +164,15 @@ def flush(
                 if not entries:
                     break
                 head = entries[0]
+                if head.get("codex"):
+                    if not codex_delivery.deliver(pane_id, head, lambda: _write_entries(path, entries)):
+                        break
+                    entries.pop(0)
+                    delivered += 1
+                    continue
+                if codex_only:
+                    # 舊版已嘗試投遞的訊息可能仍在草稿，不得改走 send-keys 重送。
+                    break
                 message = str(head.get("message", ""))
                 if not send(pane_id, message):
                     break
