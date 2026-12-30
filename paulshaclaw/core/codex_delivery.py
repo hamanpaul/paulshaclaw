@@ -63,7 +63,12 @@ def _submitted(history: Path, offset: int, prompt: str) -> bool:
     return False
 
 
-def deliver(pane: str, entry: dict[str, object], checkpoint: Callable[[], None]) -> bool:
+def deliver(
+    pane: str,
+    entry: dict[str, object],
+    checkpoint: Callable[[], None],
+    same_pane: Callable[[], bool],
+) -> bool:
     """Enter 前持久化起點，逾時後僅再查提交紀錄，絕不重貼未決訊息。"""
     history = Path(os.environ.get("CODEX_HOME") or paths.codex_root()) / "history.jsonl"
     prompt = str(entry["message"])
@@ -75,6 +80,9 @@ def deliver(pane: str, entry: dict[str, object], checkpoint: Callable[[], None])
             return False
         name = "psc-" + uuid.uuid4().hex
         _tmux("load-buffer", "-b", name, "-", data=prompt)
+        if not same_pane():
+            _tmux("delete-buffer", "-b", name)
+            return False
         try:
             _tmux("paste-buffer", "-p", "-r", "-d", "-b", name, "-t", pane)
         except (OSError, subprocess.SubprocessError):
@@ -95,6 +103,10 @@ def deliver(pane: str, entry: dict[str, object], checkpoint: Callable[[], None])
         offset = history.stat().st_size if history.exists() else 0
         entry["history_offset"] = offset
         checkpoint()
+        if not same_pane():
+            # 尚未按 Enter。flush 會把保留的訊息寫回，之後不可誤當成已提交。
+            del entry["history_offset"]
+            return False
         _tmux("send-keys", "-t", pane, "Enter")
         deadline = time.monotonic() + 2
         while not _submitted(history, offset, prompt):

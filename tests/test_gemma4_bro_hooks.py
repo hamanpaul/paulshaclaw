@@ -210,11 +210,13 @@ class BroOutTests(unittest.TestCase):
             old_root = os.environ.get("PSC_AGENTS_ROOT")
             os.environ["PSC_AGENTS_ROOT"] = agents_root
             try:
-                bro_queue.enqueue("%9", "[bro:7] queued while busy")
+                # 入列時的 pane PID 必須與送字前的目前 PID 相同，訊息才會被送出（#410 follow-up）。
+                bro_queue.enqueue("%9", "[bro:7] queued while busy", pane_pid=9009)
 
                 def fake_queue_flush():
                     bro_queue.flush(
                         "%9",
+                        resolve_pid=lambda pane_id: 9009,
                         max_attempts=5,
                         send=lambda pane_id, message: True,
                         capture=lambda pane_id: "[bro:7] queued while busy",

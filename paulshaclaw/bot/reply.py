@@ -13,6 +13,7 @@ from typing import Iterator, Mapping, Sequence
 
 from paulshaclaw.bot.listener import TelegramApiClient, TelegramApiError, load_bot_settings
 from paulshaclaw.config import paths
+from paulshaclaw.core.agent_attach import pane_pid_of
 from paulshaclaw.core.config import load_config
 
 
@@ -20,6 +21,14 @@ from paulshaclaw.core.config import load_config
 class ReplyTarget:
     user_id: int
     chat_id: int
+
+
+@dataclass(frozen=True)
+class PaneTarget:
+    """reply-to 對應表查到的 pane；pane_pid 為舊格式紀錄時為 None。"""
+
+    pane_id: str
+    pane_pid: int | None
 
 
 class TelegramChatBindingStore:
@@ -95,11 +104,12 @@ class TelegramReplyBridge:
             allowed_user_ids=self.allowed_user_ids,
             source_user_id=source_user_id,
         )
+        pane_pid = pane_pid_of(pane_id) if (self.message_pane_map is not None and pane_id) else None
         for target in targets:
             message_id = self.client.send_message(chat_id=target.chat_id, text=text)
             if self.message_pane_map is not None and message_id is not None and pane_id:
                 try:
-                    self.message_pane_map.remember(message_id=message_id, pane_id=pane_id)
+                    self.message_pane_map.remember(message_id=message_id, pane_id=pane_id, pane_pid=pane_pid)
                 except (OSError, ValueError):
                     pass
         return targets
@@ -142,26 +152,44 @@ class MessagePaneMap:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
 
-    def remember(self, *, message_id: int, pane_id: str) -> None:
+    def remember(self, *, message_id: int, pane_id: str, pane_pid: int | None = None) -> None:
+        """記錄 message_id 來自哪個 pane。pane_pid 是送出當時 pane 的根行程，用來確認之後仍是同一個 pane。
+
+        舊格式（只有 pane_id 與 ts）仍可讀，讀出的 pane_pid 為 None。
+        """
         if not pane_id:
             return
+        entry: dict[str, object] = {"pane_id": pane_id, "ts": time.time()}
+        if pane_pid is not None and pane_pid > 0:
+            entry["pane_pid"] = int(pane_pid)
         with self._locked():
             payload = self._load()
-            payload[str(int(message_id))] = {"pane_id": pane_id, "ts": time.time()}
+            payload[str(int(message_id))] = entry
             self._evict_expired(payload)
             self._enforce_cap(payload)
             self._write(payload)
 
-    def lookup_pane_id(self, message_id: int) -> str | None:
+    def lookup_target(self, message_id: int) -> PaneTarget | None:
+        """讀取 message_id 對應的 pane。超過 TTL 的紀錄視為不存在（讀取時也遵守期限）。"""
         with self._locked():
             payload = self._load()
             entry = payload.get(str(int(message_id)))
             if not isinstance(entry, dict):
                 return None
             pane_id = entry.get("pane_id")
-            if isinstance(pane_id, str) and pane_id:
-                return pane_id
-            return None
+            if not isinstance(pane_id, str) or not pane_id:
+                return None
+            ts = entry.get("ts")
+            if not isinstance(ts, (int, float)) or ts < time.time() - self.TTL_SECONDS:
+                return None
+            pane_pid = entry.get("pane_pid")
+            if not isinstance(pane_pid, int) or isinstance(pane_pid, bool) or pane_pid <= 0:
+                pane_pid = None
+            return PaneTarget(pane_id=pane_id, pane_pid=pane_pid)
+
+    def lookup_pane_id(self, message_id: int) -> str | None:
+        target = self.lookup_target(message_id)
+        return target.pane_id if target is not None else None
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:

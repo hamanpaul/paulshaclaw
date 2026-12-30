@@ -89,7 +89,7 @@ class BroQueueAlerter:
         try:
             backlogs = self._list_backlogs(now=self.now)
         except Exception as error:  # noqa: BLE001 - 佇列讀取失敗不可中斷 polling
-            logger.error("BRO_QUEUE_ALERT_READ_ERROR error=%s", error)
+            logger.error("BRO_QUEUE_ALERT_READ_ERROR error=%s", type(error).__name__)
             return
 
         stale = [
@@ -118,7 +118,7 @@ class BroQueueAlerter:
             try:
                 self.sender.send_message(chat_id=chat_id, text=text)
             except Exception as error:  # noqa: BLE001 - 送出失敗不可中斷 listener
-                logger.error("BRO_QUEUE_ALERT_SEND_ERROR chat=%d error=%s", chat_id, error)
+                logger.error("BRO_QUEUE_ALERT_SEND_ERROR error=%s", type(error).__name__)
 
         for b in new_alerts:
             if b.head_queued_at is not None:
@@ -131,7 +131,7 @@ class BroQueueAlerter:
             try:
                 chat_id = self.bindings.lookup_chat_id(user_id)
             except Exception as error:  # noqa: BLE001 - 綁定檔壞掉不可中斷
-                logger.error("BRO_QUEUE_ALERT_BINDING_ERROR user=%d error=%s", user_id, error)
+                logger.error("BRO_QUEUE_ALERT_BINDING_ERROR error=%s", type(error).__name__)
                 continue
             if chat_id is not None:
                 chat_ids.append(int(chat_id))
@@ -167,6 +167,61 @@ def format_alert(
         )
     lines.append("agent 可能卡住或無回應，請確認 pane 狀態")
     return "\n".join(lines)
+
+
+def format_stale_notice(count: int) -> str:
+    """PID 不符而移除的佇列訊息告知文字（#410 follow-up）。
+
+    只報筆數：不含訊息內容、pane 路徑或任何 token。
+    """
+    return (
+        f"已移除 {count} 則 bro 佇列訊息：入列時的 agent 已不在該 pane"
+        "（pane ID 可能已被重用），未送出，內容未顯示。"
+    )
+
+
+class StaleQueueNotifier:
+    """listener 每輪呼叫一次：移除 PID 不符的佇列訊息，並告知一次筆數。
+
+    實際移除由 `daemon.purge_stale_queues()`（底層為 `bro_queue.purge_mismatched`）完成；
+    這裡只負責把筆數推到已綁定的 chat。移除後同一批不會再被計數，因此只告知一次。
+    例外一律吞掉，不影響 listener 的訊息路由。
+    """
+
+    def __init__(
+        self,
+        *,
+        sender: _AlertSender,
+        bindings: _BindingStore,
+        allowed_user_ids: Sequence[int],
+        purge: Callable[[], Mapping[str, int]],
+    ) -> None:
+        self.sender = sender
+        self.bindings = bindings
+        self.allowed_user_ids = tuple(int(uid) for uid in allowed_user_ids)
+        self._purge = purge
+
+    def check_and_notify(self) -> None:
+        try:
+            removed = sum(int(count) for count in self._purge().values())
+        except Exception as error:  # noqa: BLE001 - 佇列讀寫失敗不可中斷 polling
+            logger.error("BRO_QUEUE_PURGE_ERROR error=%s", type(error).__name__)
+            return
+        if removed <= 0:
+            return
+        text = format_stale_notice(removed)
+        for user_id in self.allowed_user_ids:
+            try:
+                chat_id = self.bindings.lookup_chat_id(user_id)
+            except Exception as error:  # noqa: BLE001 - 綁定檔壞掉不可中斷
+                logger.error("BRO_QUEUE_PURGE_BINDING_ERROR error=%s", type(error).__name__)
+                continue
+            if chat_id is None:
+                continue
+            try:
+                self.sender.send_message(chat_id=int(chat_id), text=text)
+            except Exception as error:  # noqa: BLE001 - 送出失敗不可中斷 listener
+                logger.error("BRO_QUEUE_PURGE_SEND_ERROR error=%s", type(error).__name__)
 
 
 def _epoch_now() -> float:

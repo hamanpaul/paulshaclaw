@@ -121,6 +121,9 @@ def _minicom_label_from_args(args: str) -> str | None:
 def _run_ps(argv: list[str]) -> str | None:
     """Bounded, decode-safe ``ps``; ``None`` on any failure/timeout.
 
+    Callers pass ``-ww``: without a terminal (e.g. a service) ``ps`` cuts each
+    line at 80 columns, which hides an agent started from a long path.
+
     ``errors="replace"`` stops undecodable process arguments from raising
     ``UnicodeDecodeError`` up through the refresh path; the 1s timeout and the
     OSError/SubprocessError guard keep a slow/absent ``ps`` from blocking or crashing."""
@@ -179,7 +182,7 @@ def _process_maps() -> tuple[dict[str, str], dict[str, str]]:
     Agent detection requires a positive foreground process group matching the
     process's group. Background jobs sharing the tty cannot label an idle shell.
     Existing minicom detection remains independent of foreground job control."""
-    stdout = _run_ps(["ps", "-e", "-o", "tty=,pgid=,tpgid=,args="])
+    stdout = _run_ps(["ps", "-ww", "-e", "-o", "tty=,pgid=,tpgid=,args="])
     if stdout is None:
         return {}, {}
     minicom_by_tty: dict[str, str] = {}
@@ -205,6 +208,22 @@ def _process_maps() -> tuple[dict[str, str], dict[str, str]]:
     return minicom_by_tty, agent_by_tty
 
 
+def foreground_agents_by_tty() -> dict[str, str]:
+    """Public batch view of cockpit's foreground agent recognition, keyed by bare tty.
+
+    Shares the one bounded ``ps`` scan with the cockpit refresh; daemon-side pane
+    listings use it so `/status` names agents the same way the cockpit does."""
+    return _process_maps()[1]
+
+
+def agent_name_for(command: str, tty: str, agent_by_tty: dict[str, str] | None = None) -> str | None:
+    """Agent name for one pane: foreground process on its tty first, else the pane command."""
+    agent = (agent_by_tty or {}).get(_bare_tty(tty))
+    if not agent and command in _AGENT_COMMANDS:
+        agent = command
+    return agent or None
+
+
 def _minicom_summary(tty: str) -> str | None:
     """Per-pane fallback: derive ``minicom COMx`` from the minicom process on ``tty``.
 
@@ -213,7 +232,7 @@ def _minicom_summary(tty: str) -> str | None:
     ``None`` for an empty tty without spawning ``ps``."""
     if not tty:
         return None
-    stdout = _run_ps(["ps", "-t", _bare_tty(tty), "-o", "args="])
+    stdout = _run_ps(["ps", "-ww", "-t", _bare_tty(tty), "-o", "args="])
     if stdout is None:
         return None
     for line in stdout.splitlines():
@@ -244,9 +263,7 @@ def derive_summary(
     Foreground agents keep a consistent badge before their title or cwd."""
     title = pane.title.strip()
     host_short = pane.host_short.strip()
-    agent = (agent_by_tty or {}).get(_bare_tty(pane.pane_tty))
-    if not agent and pane.command in _AGENT_COMMANDS:
-        agent = pane.command
+    agent = agent_name_for(pane.command, pane.pane_tty, agent_by_tty)
     if agent:
         badge = f"[{agent}]"
         detail = title if title and title != host_short else (

@@ -79,9 +79,10 @@ def test_list_backlogs_does_not_mutate_queue_files():
 
 def test_list_backlogs_skips_empty_queue_files():
     # flush 送達後佇列檔會被清空／刪除；殘留空檔不應列入積壓。
-    bro_queue.enqueue("%7", "[bro:1] hello")
+    bro_queue.enqueue("%7", "[bro:1] hello", pane_pid=707)
     bro_queue.flush(
         "%7",
+        resolve_pid=lambda pane_id: 707,
         send=lambda pane_id, message: True,
         capture=lambda pane_id: "[bro:1] hello",
     )

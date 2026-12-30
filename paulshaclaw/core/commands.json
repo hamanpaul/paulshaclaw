@@ -78,7 +78,7 @@
     {
       "name": "/agent",
       "usage": "/agent [start %pane|startf %pane|attach %pane|detach|stop|status]",
-      "summary": "管理控制 agent session（claude-gemma4 或 attach 既有 pane）",
+      "summary": "管理控制 agent session（start 成功即 attach；多個 agent（Claude、Codex 等）且未 attach 時不自動選，不送訊息也不停止）",
       "telegram_menu": {
         "command": "agent",
         "description": "管理控制 agent",

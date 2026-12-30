@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -187,26 +188,41 @@ class MessagePaneMap:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
 
-    def remember(self, *, message_id: int, pane_id: str) -> None:
+    def remember(self, *, message_id: int, pane_id: str, pane_pid: int | None = None) -> None:
+        # pane_pid 是送出當時 pane 的根行程，讓 listener 之後能確認仍是同一個 pane（#410）。
         if not pane_id:
             return
+        entry: dict[str, object] = {"pane_id": pane_id, "ts": time.time()}
+        if pane_pid is not None and pane_pid > 0:
+            entry["pane_pid"] = int(pane_pid)
         with self._locked():
             payload = self._load()
-            payload[str(int(message_id))] = {"pane_id": pane_id, "ts": time.time()}
+            payload[str(int(message_id))] = entry
             self._evict_expired(payload)
             self._enforce_cap(payload)
             self._write(payload)
 
-    def lookup_pane_id(self, message_id: int) -> str | None:
+    def lookup_target(self, message_id: int) -> tuple[str, int | None] | None:
+        # 讀取時也遵守 TTL；舊格式（只有 pane_id 與 ts）仍可讀，pane_pid 為 None。
         with self._locked():
             payload = self._load()
             entry = payload.get(str(int(message_id)))
             if not isinstance(entry, dict):
                 return None
             pane_id = entry.get("pane_id")
-            if isinstance(pane_id, str) and pane_id:
-                return pane_id
-            return None
+            if not isinstance(pane_id, str) or not pane_id:
+                return None
+            ts = entry.get("ts")
+            if not isinstance(ts, (int, float)) or ts < time.time() - self.TTL_SECONDS:
+                return None
+            pane_pid = entry.get("pane_pid")
+            if not isinstance(pane_pid, int) or isinstance(pane_pid, bool) or pane_pid <= 0:
+                pane_pid = None
+            return pane_id, pane_pid
+
+    def lookup_pane_id(self, message_id: int) -> str | None:
+        target = self.lookup_target(message_id)
+        return target[0] if target is not None else None
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
@@ -355,15 +371,33 @@ def send_reply(
     if not token:
         raise ValueError("PSC_TELEGRAM_BOT_TOKEN 未設定")
     client = TelegramApiClient(token, opener=opener, api_base=api_base)
+    pane_pid = _pane_pid_of(resolved_pane_id) if message_pane_map is not None else None
     for target in targets:
         for chunk in _chunk_text(text):
             message_id = client.send_message(chat_id=target.chat_id, text=chunk)
             if message_pane_map is not None and message_id is not None:
                 try:
-                    message_pane_map.remember(message_id=message_id, pane_id=resolved_pane_id)
+                    message_pane_map.remember(message_id=message_id, pane_id=resolved_pane_id, pane_pid=pane_pid)
                 except (OSError, ValueError):
                     pass
     return targets
+
+
+def _pane_pid_of(pane_id: str | None) -> int | None:
+    """tmux pane 的根行程 PID（與 paulshaclaw/core/agent_attach.pane_pid_of 相同語意）。"""
+    if not pane_id:
+        return None
+    try:
+        result = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pane_id, "#{pane_pid}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        value = int(result.stdout.strip())
+    except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 def main(argv: Sequence[str] | None = None) -> int:

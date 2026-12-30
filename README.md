@@ -319,6 +319,7 @@ cursor 依 M6 §5.3 恢復：cursor 過期（`CursorExpired`）或 DB／runtime 
   - 資料表：展開一張表看最新的列，「載入更舊」往前翻，展開一列看所有欄位（NULL 顯示為 `NULL`；有值但 Thala 沒有傳回的標示「未提供」）。claim 與每次 job attempt 底下也各有一個「資料表」，只列屬於它的資料列：依欄名找出所有帶 `claim_id`（或 `job_id` 加 `attempt`，含 `origin_job_id` 這類帶前綴的）的表，再加上以其他識別碼關聯的規格、預算帳、決定時間、worktree 事件等；沒有資料的表不列。
   - 需要 Thala 支援唯讀查詢 `tables` 與 `table_rows`（協定仍為 3）；較舊的 Thala 在這些節點顯示「此版 Thala 不支援資料表查詢，或查詢失敗」，claim 底下只列得出回覆提到的 job，其他各節不受影響。
 - Telegram：`/manager status` 查 Thala（open claim 數、待回答、需處理、執行中的 job）；`/manager tick` 與 `/dispatch <task_id>` 已停用（`/dispatch %<pane> <訊息>` 照常轉送到 tmux pane）。
+- Telegram `/agent`（#410）：一般訊息只送到確認仍是同一個 pane 且有 agent 在跑的目標。agent 清單取啟動指令符合與 cockpit 前景辨識（Claude、Codex 等）的聯集，自動選取、`/agent stop`／`status`、`/status` 與送字前檢查共用同一份清單。偵測到多個 agent 且未 attach 時不自動選，回覆候選清單與 `/agent attach %N`；`/agent start` 成功後該 pane 即 attach；指定的 pane 已在跑 agent 時同樣 attach 並保存。送出啟動指令後有 60 秒寬限，期間 agent 尚未出現（pane 仍是 shell）不視為失效，訊息暫不送出也不排隊，agent 就緒後照常送；寬限期過仍沒有 agent 才標示失效。attach 對象（pane ID 與 pane PID）持久化於 `agent-attach.json`，重啟後沿用，失效後不改送其他 agent，需重新 attach。`/agent stop` 有 attach 時只停該 pane。佇列訊息記錄入列時的 pane PID，PID 不符或無紀錄的訊息不送，並由 listener 告知移除筆數。`/status` 列出 agent 名稱、目錄名稱、pane ID 與位置。
 - **bot 主動告警**（掛在 listener 既有的 polling 迴圈，不另起常駐進程；只通知、不做容量治理）：
   - bro-queue 積壓超過 `PSC_BRO_QUEUE_ALERT_THRESHOLD_SECONDS`（預設 600 秒）未消化時告警（#275）。
   - 主機 `MemAvailable` 低於 `PSC_MEM_ALERT_LOW_MB`（預設 3072）時告警一次，附 RSS 用量前幾名（依程序名稱彙總）；回到 `PSC_MEM_ALERT_RECOVER_MB`（預設 4096）以上送恢復通知。`PSC_MEM_ALERT_DISABLED=1` 關閉（#379）。

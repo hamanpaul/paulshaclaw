@@ -83,3 +83,19 @@ def isolate_thala_consumer_env(
         str(tmp_path_factory.mktemp("thala-cursor") / "cursor.json"),
     )
     yield
+
+
+@pytest.fixture(autouse=True)
+def isolate_agent_attach_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """#410：`/agent attach` 的狀態檔每個測試各自一份，不讀寫真實 state 目錄。
+
+    daemon 建構時會載入 attach 狀態；沒有這層隔離，開發機上的真實 attach 紀錄會汙染測試。
+    """
+    from paulshaclaw.core import agent_attach
+
+    state_path = tmp_path_factory.mktemp("agent-attach") / agent_attach.ATTACH_STATE_FILE
+    monkeypatch.setattr(agent_attach, "attach_state_path", lambda: state_path)
+    yield
