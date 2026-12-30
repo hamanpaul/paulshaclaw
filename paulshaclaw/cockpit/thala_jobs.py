@@ -1,17 +1,22 @@
 """JOBS 面板的 claim 中心渲染（paulshaclaw#393，M6 WP-C6）。
 
 純函式：``JobsView`` → ``JobsNodeSpec``，不碰 widget、不查 thala。
+- 未結案 claim 依 repo 分群（只有一個 repo 時不畫 repo 層）；同 repo 內同一 issue
+  有兩張以上未結案才另成 issue 群，其餘直接列在 repo 之下。群依其中最優先的 claim 排序。
 - claim 為父節點；執行中／等待啟動／啟動受阻的 job 為子節點，顯示 stage、
   persona、agent_model（thala 沒給或 inspect 不到時顯示 ``--``）。
 - 多標記同時成立、互不覆蓋；原因只原樣顯示 thala 的中文字串。
 - 每個 claim 顯示推導時間（freshness）；已結案的 claim 沉底、預設收合。
 
 主列寬度預算（不變式：主列含 Tree 展開箭頭不超過給定寬度）：
-glyph → claim 欄（全批同寬以對齊；必要時縮短，讓需要處理的 claim 放得下第一個標記）→
-freshness（優先保留）→ 標記（放不下的收成「+N」）→ project／branch／issue（從尾端丟）。
-葉節點補兩格與展開箭頭同寬，所以有無子節點的主列 glyph 與 claim 欄都在同一欄起點。
+glyph → freshness（最優先保留，不足一個字元寬的窄面板才截短）→ claim 名稱（全批同寬以對齊；
+必要時縮短，讓需要處理的 claim 放得下第一個標記）→ 標記（放不下的收成「+N」）→
+issue／project／branch（省略群組已有的資訊，從尾端丟）。葉節點補兩格與展開箭頭同寬，所以有無子節點的主列 glyph 與
+claim 欄都在同一欄起點。群組列（repo／issue）同樣受寬度限制，次要欄從尾端丟。
 """
 from __future__ import annotations
+
+from collections import Counter
 
 from paulshaclaw.thala.view import (
     MARK_ANSWER_PENDING,
@@ -140,12 +145,44 @@ def _fit_marks(marks: list[str], budget: int) -> list[str]:
     return []
 
 
+def _clip_text(text: str, width: int) -> str:
+    """依顯示寬度由左截斷（全形字佔兩欄，不會超過 ``width``）。"""
+    out = ""
+    used = 0
+    for ch in text:
+        cost = _display_width(ch)
+        if used + cost > width:
+            break
+        out += ch
+        used += cost
+    return out
+
+
 def _truncate(text: str, width: int) -> str:
     if width <= 0:
         return ""
     if _display_width(text) <= width:
         return text
-    return _ellipsize_middle(text, width) if width >= 3 else text[:width]
+    return _ellipsize_middle(text, width) if width >= 3 else _clip_text(text, width)
+
+
+def _clip_segments(segments: tuple[tuple[str, str], ...], width: int) -> list[tuple[str, str]]:
+    """由左而右依顯示寬度截斷片段（保留樣式）；連 glyph 都放不下的極窄寬度只留得下的部分。"""
+    if sum(_display_width(text) for text, _ in segments) <= width:
+        return list(segments)
+    out: list[tuple[str, str]] = []
+    used = 0
+    for text, style in segments:
+        room = width - used
+        if room <= 0:
+            break
+        clipped = _clip_text(text, room)
+        used += _display_width(clipped)
+        if clipped:
+            out.append((clipped, style))
+        if len(clipped) < len(text):
+            break
+    return out
 
 
 def _row_marks(claim: ClaimView) -> list[str]:
@@ -167,51 +204,58 @@ def _lead_mark_width(claim: ClaimView) -> int:
 
 
 def _main_row_segments(
-    claim: ClaimView, claim_col: int, rest_width: int
-) -> tuple[tuple[str, str], ...]:
+    claim: ClaimView, claim_col: int, rest_width: int, identifiers: tuple[str, str, str]
+) -> list[tuple[str, str]]:
     """主列（不含展開箭頭／補齊空白）的片段；總顯示寬度不超過 ``rest_width``。"""
     marks = _row_marks(claim)
     avail = rest_width - _display_width(_GLYPH)
-    claim_text = _pad_display(_ellipsize_middle(claim.claim, claim_col), claim_col) + " "
-    if _display_width(claim_text) > avail:
-        claim_text = _truncate(claim.claim, max(avail - 1, 0)) + " "
-    avail -= _display_width(claim_text)
-    # freshness 最優先（#393 要求顯示推導時間），預算不夠才截短。
+    # freshness 最優先（#393 要求顯示推導時間）：先保留它的位置，claim 名稱與標記只用剩下的寬度。
     freshness = _truncate(claim.freshness, avail)
     avail -= _display_width(freshness)
+    claim_text = _pad_display(_ellipsize_middle(claim.claim, claim_col), claim_col) + " "
+    if _display_width(claim_text) > avail:
+        room = avail - 1
+        claim_text = _truncate(claim.claim, room) + " " if room > 0 else ""
+    avail -= _display_width(claim_text)
     tokens = _fit_marks(marks, avail)
     avail -= sum(_display_width(token) for token in tokens)
-    ident = _fit_trailer(
-        (
-            claim.project if claim.project != MISSING else "",
-            claim.target_branch if claim.target_branch != MISSING else "",
-            claim.issue if claim.issue != MISSING else "",
-        ),
-        avail - _display_width(_SEPARATOR),
-    )
+    room = avail - _display_width(_SEPARATOR)
+    issue = identifiers[0]
+    issue_width = _display_width(issue)
+    # 編號不可從中間截斷。剛好放得下時，優先顯示編號而非省略號。
+    if issue and room < issue_width + 2:
+        ident = issue if issue_width <= room else ""
+    else:
+        ident = _fit_trailer(identifiers, room)
     trailer = f"{ident}{_SEPARATOR}{freshness}" if ident else freshness
     mark_segments = []
     for token in tokens:
         mark = token[1:-2] if token.startswith("[") else ""
         default = _FINISHED if claim.closed else _NEUTRAL
         mark_segments.append((token, _MARK_COLORS.get(mark, default)))
-    return (
-        (_GLYPH, claim_color(claim)),
-        (claim_text, "bold" if claim.needs_attention else ""),
-        *mark_segments,
-        (trailer, ""),
+    return _clip_segments(
+        (
+            (_GLYPH, claim_color(claim)),
+            (claim_text, "bold" if claim.needs_attention else ""),
+            *mark_segments,
+            (trailer, ""),
+        ),
+        rest_width,
     )
 
 
-def _claim_spec(claim: ClaimView, claim_col: int, width: int, depth: int = 1) -> JobsNodeSpec:
+def _claim_spec(
+    claim: ClaimView, claim_col: int, width: int, depth: int, *, issue: str = "", project: str = ""
+) -> JobsNodeSpec:
     # 子節點在下一層：多一層 guide 縮排，且是葉節點（沒有展開箭頭）。
     children = _claim_children(claim, width - _GUIDE_WIDTH * depth)
     rest_width = width - _GUIDE_WIDTH * (depth - 1) - _ARROW_WIDTH
-    segments = list(_main_row_segments(claim, claim_col, rest_width))
+    branch = claim.target_branch if claim.target_branch != MISSING else ""
+    segments = _main_row_segments(claim, claim_col, rest_width, (issue, project, branch))
     if not children:
         # 葉節點沒有展開箭頭：補兩格，讓 glyph／claim 欄與有子節點的列同一欄起點。
-        text, color = segments[0]
-        segments[0] = (_ROW_ALIGN + text, color)
+        text, color = segments[0] if segments else ("", "")
+        segments[:1] = [(_ROW_ALIGN + text, color)]
     return JobsNodeSpec(
         key=claim.claim,
         segments=tuple(segments),
@@ -237,25 +281,193 @@ def _claim_column(claims: tuple[ClaimView, ...], width: int) -> int:
     return max(min(column, rest - fresh), min(natural, _CLAIM_MIN_WHEN_TIGHT))
 
 
+_OPEN_SCOPE = "open"
+_CLOSED_SCOPE = "closed"
+_ISSUE_GROUP_MIN = 2  # 同一 repo 內同一 issue 至少這麼多張未結案 claim 才另成一群
+
+
+def _repo_names(claims: tuple[ClaimView, ...]) -> dict[str, str]:
+    """repo → 群組標題名稱。同名 project 來自不同 owner 時改用完整 ``owner/name``；缺 repo 為 ``--``。"""
+    project_of = {claim.repo: claim.project for claim in claims}
+    siblings = Counter(project for repo, project in project_of.items() if repo != MISSING)
+    return {
+        repo: repo if repo != MISSING and siblings[project] > 1 else project
+        for repo, project in project_of.items()
+    }
+
+
+def _has_issue(claim: ClaimView) -> bool:
+    return claim.issue not in (MISSING, "")
+
+
+def _issue_label(issue: str) -> str:
+    """``owner/name#N`` → ``#N``；沒有 ``#`` 的字串當成編號原樣顯示。"""
+    return f"#{issue.rpartition('#')[2] if '#' in issue else issue}"
+
+
+def _group_spec(
+    key: str,
+    parts: tuple[str, ...],
+    *,
+    width: int,
+    depth: int,
+    color: str,
+    bold: bool,
+    children: tuple[JobsNodeSpec, ...],
+    expand: bool,
+) -> JobsNodeSpec:
+    """群組列（repo／issue）：主列含 guide 縮排、展開箭頭與 glyph，總寬不超過 ``width``。
+    次要欄依 ``_fit_trailer`` 從尾端丟棄，名稱（第一欄）盡量保留。"""
+    budget = width - _GUIDE_WIDTH * (depth - 1) - _ARROW_WIDTH
+    text = _fit_trailer(parts, budget - _display_width(_GLYPH))
+    text = text or _truncate(" · ".join(parts), budget - _display_width(_GLYPH))
+    return JobsNodeSpec(
+        key=key,
+        segments=tuple(_clip_segments(((_GLYPH, color), (text, "bold" if bold else "")), budget)),
+        children=children,
+        expand=expand,
+    )
+
+
+def _issue_spec(
+    prefix: str, issue: str, members: list[ClaimView], *, width: int, depth: int, column: int, closed: bool
+) -> JobsNodeSpec:
+    children = tuple(_claim_spec(claim, column, width, depth + 1) for claim in members)
+    color, bold = (_FINISHED, False) if closed else (claim_color(members[0]), any(c.needs_attention for c in members))
+    return _group_spec(
+        f"{prefix}/issue/{issue}",
+        (f"{_issue_label(issue)} · {len(members)} 張",),
+        width=width,
+        depth=depth,
+        color=color,
+        bold=bold,
+        children=children,
+        expand=not closed,
+    )
+
+
+def _issue_level(
+    claims: list[ClaimView],
+    counts: Counter,
+    *,
+    width: int,
+    depth: int,
+    column: int,
+    closed: bool,
+    prefix: str,
+    show_project: bool,
+) -> tuple[JobsNodeSpec, ...]:
+    """同一 repo 內的一層：同 issue 兩張以上成群（群位於其中最優先 claim 的位置），其餘直接列出。"""
+    entries: list[ClaimView | tuple[str, list[ClaimView]]] = []
+    buckets: dict[str, list[ClaimView]] = {}
+    for claim in claims:
+        if _has_issue(claim) and counts[(claim.repo, claim.issue)] >= _ISSUE_GROUP_MIN:
+            members = buckets.get(claim.issue)
+            if members is None:
+                members = buckets[claim.issue] = []
+                entries.append((claim.issue, members))
+            members.append(claim)
+        else:
+            entries.append(claim)
+    specs: list[JobsNodeSpec] = []
+    for entry in entries:
+        if isinstance(entry, ClaimView):
+            issue = _issue_label(entry.issue) if _has_issue(entry) else ""
+            project = entry.project if show_project and entry.project != MISSING else ""
+            specs.append(_claim_spec(entry, column, width, depth, issue=issue, project=project))
+        else:
+            issue, members = entry
+            specs.append(_issue_spec(prefix, issue, members, width=width, depth=depth, column=column, closed=closed))
+    return tuple(specs)
+
+
+def _repo_spec(
+    repo: str,
+    members: list[ClaimView],
+    *,
+    names: dict[str, str],
+    width: int,
+    depth: int,
+    column: int,
+    counts: Counter,
+    scope: str,
+) -> JobsNodeSpec:
+    closed = scope == _CLOSED_SCOPE
+    prefix = f"{scope}/repo/{repo}"
+    children = _issue_level(
+        members, counts, width=width, depth=depth + 1, column=column, closed=closed, prefix=prefix, show_project=False
+    )
+    if closed:
+        parts: tuple[str, ...] = (names[repo], f"已結案 {len(members)}")
+        color, bold = _FINISHED, False
+    else:
+        parts = (names[repo], f"未結案 {len(members)}")
+        extra = (
+            ("待回答", sum(c.awaiting_answer for c in members)),
+            ("需處理", sum(c.needs_handling for c in members)),
+            ("執行中", sum(c.is_running for c in members)),
+        )
+        parts += tuple(f"{label} {count}" for label, count in extra if count)
+        color = claim_color(members[0])
+        bold = any(c.needs_attention for c in members)
+    return _group_spec(
+        prefix,
+        parts,
+        width=width,
+        depth=depth,
+        color=color,
+        bold=bold,
+        children=children,
+        expand=not closed,
+    )
+
+
+def _tree(
+    claims: tuple[ClaimView, ...], width: int, depth: int, scope: str, names: dict[str, str]
+) -> tuple[JobsNodeSpec, ...]:
+    """claim 依 repo → issue 分群；只有一個 repo 時不畫 repo 層。``depth`` 是這一批頂層節點的層級。"""
+    if not claims:
+        return ()
+    counts = Counter((claim.repo, claim.issue) for claim in claims if _has_issue(claim))
+    multi_repo = len({claim.repo for claim in claims}) > 1
+    has_issue_group = any(n >= _ISSUE_GROUP_MIN for n in counts.values())
+    # 全批共用一個 claim 欄寬，以最深的一層計算，讓各層的 claim 欄對齊。
+    deepest = depth + int(multi_repo) + int(has_issue_group)
+    column = _claim_column(claims, width - _GUIDE_WIDTH * (deepest - 1))
+    if not multi_repo:
+        return _issue_level(
+            list(claims), counts, width=width, depth=depth, column=column,
+            closed=scope == _CLOSED_SCOPE, prefix=scope, show_project=True
+        )
+    by_repo: dict[str, list[ClaimView]] = {}
+    for claim in claims:  # dict 保留第一次出現的順序＝群組中最優先 claim 的順序
+        by_repo.setdefault(claim.repo, []).append(claim)
+    return tuple(
+        _repo_spec(
+            repo, members, names=names, width=width, depth=depth, column=column, counts=counts, scope=scope
+        )
+        for repo, members in by_repo.items()
+    )
+
+
 def build_claim_nodes(view: JobsView, width: int) -> tuple[JobsNodeSpec, ...]:
-    """``JobsView`` → Tree 節點；未結案在前，最近結案的收成一個預設收合的群（新到舊）。
+    """``JobsView`` → Tree 節點。未結案的 claim 依 repo → issue 分群（群依其中最優先的 claim 排序）；
+    最近結案的收成一個預設收合的 ``__closed__`` 群，展開後同樣依 repo、issue 分群（新到舊）。
 
     ``width`` 是面板可寫入的顯示寬度；每個主列（含展開箭頭與 guide 縮排）都不超過它。
+    節點 key 只由 claim 與 repo／issue 決定、與寬度無關，重排時展開狀態與游標得以保留。
     """
-    open_claims = view.open_claims
+    names = _repo_names(view.claims)
     closed = view.closed_claims
-    # claim 欄寬全批共用：只算一次（放在推導式裡每個 claim 重算會變成 O(n²)，跑在 UI 執行緒）。
-    open_col = _claim_column(open_claims, width)
-    specs = [_claim_spec(claim, open_col, width) for claim in open_claims]
+    specs = list(_tree(view.open_claims, width, 1, _OPEN_SCOPE, names))
     if closed:
-        closed_col = _claim_column(closed, width - _GUIDE_WIDTH)
         # thala 的 status 只帶最近 50 件；全部的在瀏覽器。
         label = _truncate(f"最近結案 {len(closed)} 件（全部：m）", width - _ARROW_WIDTH - _display_width(_GLYPH))
         specs.append(
             JobsNodeSpec(
                 key="__closed__",
                 segments=((_GLYPH, _FINISHED), (label, _FINISHED)),
-                children=tuple(_claim_spec(claim, closed_col, width, depth=2) for claim in closed),
+                children=_tree(closed, width, 2, _CLOSED_SCOPE, names),
                 expand=False,
             )
         )
