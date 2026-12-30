@@ -17,7 +17,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from paulshaclaw.config import paths
 from paulshaclaw.cost.config import AgyProviderConfig, CopilotAccountConfig, CostConfig
-from paulshaclaw.cost.models import CopilotAccountUsage, ProviderSnapshot, UsageWindow
+from paulshaclaw.cost.models import (
+    OBSERVATION_EXPIRE_SECONDS,
+    CopilotAccountUsage,
+    ProviderSnapshot,
+    UsageWindow,
+)
+from paulshaclaw.cost.thala_quota import ThalaWeeklyQuota, fetch_thala_weekly_quotas
 
 CopilotFetcher = Callable[[CopilotAccountConfig], tuple[int, str]]
 JsonFetcher = Callable[[str, Mapping[str, str]], dict[str, Any]]
@@ -32,9 +38,6 @@ _ACCOUNT_RE = re.compile(r"account\s+([A-Za-z0-9-]+)")
 # host (the original unbounded 3.3GB scan crashed the WSL2 VM). Files larger
 # than this are skipped; the primary plan-quota path reads no local files.
 _COPILOT_EVENT_FILE_MAX_BYTES = 64 * 1024 * 1024
-_CLAUDE_LOCAL_EVENT_FILE_MAX_BYTES = 64 * 1024 * 1024
-_CODEX_LOCAL_EVENT_FILE_MAX_BYTES = 64 * 1024 * 1024
-_LOCAL_TOKEN_WINDOW_SECONDS = 5 * 60 * 60
 
 
 def _unknown_codex() -> ProviderSnapshot:
@@ -136,6 +139,7 @@ def _window_from_rate_limit(
     rate_limit: Any,
     *,
     now: datetime,
+    observed_at: datetime | None = None,
 ) -> UsageWindow | None:
     if not isinstance(rate_limit, Mapping):
         return None
@@ -157,6 +161,7 @@ def _window_from_rate_limit(
         used_percent=used_percent,
         reset_at=reset_at,
         display_reset=_display_reset(reset_at, now),
+        observed_at=observed_at,
     )
 
 
@@ -189,14 +194,6 @@ def _agy_account_config(config: AgyProviderConfig) -> CopilotAccountConfig:
     )
 
 
-def _file_is_fresh(path: Path, max_age_seconds: int) -> bool:
-    try:
-        stat = path.stat()
-    except OSError:
-        return False
-    return time.time() - stat.st_mtime <= max_age_seconds
-
-
 def _file_is_fresh_at(path: Path, *, max_age_seconds: int, now: datetime) -> bool:
     try:
         stat = path.stat()
@@ -205,89 +202,137 @@ def _file_is_fresh_at(path: Path, *, max_age_seconds: int, now: datetime) -> boo
     return now.timestamp() - stat.st_mtime <= max_age_seconds
 
 
-def _file_in_current_token_window(path: Path, *, now: datetime) -> bool:
-    try:
-        stat = path.stat()
-    except OSError:
-        return False
-    cutoff = now.timestamp() - _LOCAL_TOKEN_WINDOW_SECONDS
-    return stat.st_mtime >= cutoff
+# --- 已用百分比來源（paulshaclaw#408）----------------------------------------
+# 每個視窗都帶 observed_at；顯示端依 observed_at 判斷新舊（見 models.py）。
+# Codex 本機 session 只讀尾端，讀取量與檔案大小無關；先讀 _TAIL_FIRST_BYTES，
+# 找不到 token_count 才加倍，至多 _TAIL_MAX_BYTES。
+_CODEX_RECENT_SESSIONS = 5
+_TAIL_FIRST_BYTES = 1024 * 1024
+_TAIL_MAX_BYTES = 8 * 1024 * 1024
+_OBSERVED_FLOOR = datetime.min.replace(tzinfo=timezone.utc)
 
 
-def _claude_message_token_total(
-    message: Mapping[str, Any],
-    record: Mapping[str, Any] | None = None,
-) -> int:
-    model = message.get("model")
-    if not isinstance(model, str):
-        return 0
+def _read_tail_lines(path: Path, max_bytes: int) -> tuple[list[bytes], bool]:
+    """回傳檔尾最多 max_bytes 內的行（由舊到新）與是否已讀到檔頭。
 
-    normalized_model = model.lower()
-    if not normalized_model.startswith("claude-"):
-        return 0
-    if any(excluded in normalized_model for excluded in ("gemma4", "vllm", "openai-compatible")):
-        return 0
-    records = (message, record) if record is not None else (message,)
-    if _is_openai_compatible_claude_record(*records):
-        return 0
-
-    usage = message.get("usage")
-    if not isinstance(usage, Mapping):
-        return 0
-
-    total = 0
-    for key in (
-        "input_tokens",
-        "output_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-    ):
-        try:
-            total += int(usage.get(key, 0) or 0)
-        except (TypeError, ValueError):
-            continue
-    return total
+    從中間開始時丟掉第一個不完整的行；檔尾若是寫到一半的行，交由呼叫端的
+    JSON 解析略過。"""
+    with path.open("rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        start = max(0, size - max_bytes)
+        handle.seek(start)
+        data = handle.read(size - start)
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]
+    return lines, start == 0
 
 
-def _claude_local_token_total(claude_home: Path, *, now: datetime | None = None) -> int:
-    projects = claude_home / "projects"
-    if not projects.exists():
-        return 0
-
-    resolved_now = now or _now_utc()
-    total = 0
-    for session_path in projects.rglob("*.jsonl"):
-        try:
-            stat = session_path.stat()
-        except OSError:
-            continue
-        if stat.st_size > _CLAUDE_LOCAL_EVENT_FILE_MAX_BYTES:
-            continue
-        if not _file_in_current_token_window(session_path, now=resolved_now):
-            continue
-        try:
-            with session_path.open("r", encoding="utf-8", errors="ignore") as handle:
-                for line in handle:
-                    try:
-                        payload = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    message = payload.get("message")
-                    if isinstance(message, Mapping):
-                        total += _claude_message_token_total(message, payload)
-        except OSError:
-            continue
-    return total
-
-
-def _estimated_window_from_tokens(tokens: int) -> UsageWindow:
-    return UsageWindow(
-        used_percent=max(1, min(100, tokens // 10000)),
-        reset_at=None,
-        display_reset="local",
+def _is_codex_plan_quota(rate_limits: Mapping[str, Any]) -> bool:
+    """方案本身的額度，且至少有一個視窗。其他 limit_id 或沒有視窗的紀錄不能蓋掉有效讀數。"""
+    return rate_limits.get("limit_id") in (None, "codex") and any(
+        isinstance(rate_limits.get(slot), Mapping) for slot in ("primary", "secondary")
     )
+
+
+def _latest_codex_rate_limits(path: Path) -> tuple[datetime, Mapping[str, Any]] | None:
+    """檔尾最新一筆帶時間戳的 token_count（rate_limits）；以時間戳比較，不看行序以外的條件。"""
+    budget = _TAIL_FIRST_BYTES
+    while True:
+        lines, reached_start = _read_tail_lines(path, budget)
+        best: tuple[datetime, Mapping[str, Any]] | None = None
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            payload = _codex_token_count_payload(record)
+            if payload is None or payload.get("type") != "token_count":
+                continue
+            rate_limits = payload.get("rate_limits")
+            if not isinstance(rate_limits, Mapping) or not _is_codex_plan_quota(rate_limits):
+                continue
+            observed = _parse_event_timestamp(record.get("timestamp")) or _parse_event_timestamp(
+                payload.get("timestamp")
+            )
+            if observed is None:
+                continue
+            if best is None or observed >= best[0]:
+                best = (observed, rate_limits)
+        if best is not None or reached_start or budget >= _TAIL_MAX_BYTES:
+            return best
+        budget = min(budget * 2, _TAIL_MAX_BYTES)
+
+
+def _mtime_or_zero(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _newer_window(local: UsageWindow | None, remote: UsageWindow | None) -> UsageWindow | None:
+    """兩個來源取觀測時間較新者；時間相同取本機（local）。"""
+    if remote is None:
+        return local
+    if local is None:
+        return remote
+    remote_at = remote.observed_at or _OBSERVED_FLOOR
+    local_at = local.observed_at or _OBSERVED_FLOOR
+    return remote if remote_at > local_at else local
+
+
+def _thala_weekly_window(quota: ThalaWeeklyQuota | None, now: datetime) -> UsageWindow | None:
+    if quota is None:
+        return None
+    return UsageWindow(
+        used_percent=quota.used_percent,
+        reset_at=quota.reset_at,
+        display_reset=_display_reset(quota.reset_at, now) if quota.reset_at is not None else None,
+        observed_at=quota.observed_at,
+    )
+
+
+def _with_thala_weekly(provider: ProviderSnapshot, quota: UsageWindow | None) -> ProviderSnapshot:
+    """把 Thala 的週額度與本機 weekly 比較觀測時間，採較新者。Thala 缺漏時原樣回傳。"""
+    if quota is None:
+        return provider
+    local = provider.windows.get("weekly")
+    winner = _newer_window(local, quota)
+    if winner is local:
+        return provider
+    windows = dict(provider.windows)
+    windows["weekly"] = winner
+    if not provider.windows:
+        # 本機沒有任何讀數，整個 provider 改由 Thala 提供（不沿用本機的 unknown 說明）。
+        return dataclasses.replace(
+            provider, source_status="fresh", source="thala", windows=windows, note=None
+        )
+    return dataclasses.replace(provider, windows=windows)
+
+
+def _claude_sidecar_windows(sidecar: Path, now: datetime) -> dict[str, UsageWindow]:
+    payload = _read_json_file(sidecar)
+    rate_limits = payload.get("rate_limits") if payload else None
+    if not isinstance(rate_limits, Mapping):
+        return {}
+    try:
+        file_observed = datetime.fromtimestamp(sidecar.stat().st_mtime, timezone.utc)
+    except OSError:
+        file_observed = None
+    windows: dict[str, UsageWindow] = {}
+    for key, raw_key in (("five_hour", "five_hour"), ("weekly", "seven_day")):
+        raw = rate_limits.get(raw_key)
+        if not isinstance(raw, Mapping):
+            continue
+        # 新版 sidecar 每個視窗自帶 observed_at；舊版只有檔案時間，當作最後一次寫入。
+        observed = _parse_event_timestamp(raw.get("observed_at")) or file_observed
+        window = _window_from_rate_limit(raw, now=now, observed_at=observed)
+        if window is not None:
+            windows[key] = window
+    return windows
 
 
 def _read_codex_token(auth_path: Path) -> tuple[str, str]:
@@ -326,7 +371,9 @@ def _is_safe_codex_usage_url(url: str) -> bool:
     )
 
 
-def _codex_window(raw: Any, now: datetime) -> UsageWindow | None:
+def _codex_window(raw: Any, now: datetime, *, observed_at: datetime | None) -> UsageWindow | None:
+    """Codex 的一個視窗讀數。已過重置時間的視窗保留原值與原重置時間；是否顯示為
+    「已重置待更新」由顯示端依觀測時間判斷，這裡不推定 0%。"""
     if not isinstance(raw, Mapping):
         return None
 
@@ -346,26 +393,11 @@ def _codex_window(raw: Any, now: datetime) -> UsageWindow | None:
     if reset_at is None:
         return None
 
-    # If the window already reset (no fresh reading since Codex was last used),
-    # the budget has rolled over to a new, unused window. Roll the reset time
-    # forward by the window length and report 0% used — so the footer shows a
-    # live `0%` instead of a bare `--` or the now-obsolete used_percent.
-    if reset_at <= now:
-        window_minutes = raw.get("window_minutes")
-        try:
-            step = timedelta(minutes=int(window_minutes))
-        except (TypeError, ValueError):
-            step = timedelta()
-        if step.total_seconds() <= 0:
-            return None
-        while reset_at <= now:
-            reset_at += step
-        used_percent = 0
-
     return UsageWindow(
         used_percent=used_percent,
         reset_at=reset_at,
         display_reset=_display_reset(reset_at, now),
+        observed_at=observed_at,
     )
 
 
@@ -381,109 +413,43 @@ def _codex_token_count_payload(record: Mapping[str, Any]) -> Mapping[str, Any] |
     return None
 
 
-def _codex_local_token_total(codex_home: Path, *, now: datetime | None = None) -> int:
-    sessions = codex_home / "sessions"
-    if not sessions.exists():
-        return 0
-
-    resolved_now = now or _now_utc()
-    observed = 0
-    for session_path in sessions.rglob("*.jsonl"):
-        try:
-            stat = session_path.stat()
-        except OSError:
-            continue
-        if stat.st_size > _CODEX_LOCAL_EVENT_FILE_MAX_BYTES:
-            continue
-        if not _file_in_current_token_window(session_path, now=resolved_now):
-            continue
-        session_observed = 0
-        try:
-            with session_path.open("r", encoding="utf-8", errors="ignore") as handle:
-                for line in handle:
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(record, dict):
-                        continue
-                    payload = _codex_token_count_payload(record)
-                    if payload is None:
-                        continue
-                    if payload.get("type") != "token_count":
-                        continue
-                    # Newer Codex sessions nest usage under info.total_token_usage;
-                    # older ones put total_token_usage / total_tokens on the payload.
-                    total_usage = payload.get("total_token_usage")
-                    if not isinstance(total_usage, Mapping):
-                        info = payload.get("info")
-                        if isinstance(info, Mapping):
-                            total_usage = info.get("total_token_usage")
-                    if isinstance(total_usage, Mapping):
-                        raw_total = total_usage.get("total_tokens")
-                    else:
-                        raw_total = payload.get("total_tokens")
-                    try:
-                        session_observed = max(session_observed, int(raw_total))
-                    except (TypeError, ValueError):
-                        continue
-        except OSError:
-            continue
-        observed += session_observed
-    return observed
-
-
 def _codex_local_rate_limits(codex_home: Path, now: datetime) -> dict[str, UsageWindow] | None:
-    """Read the trusted quota Codex already wrote to its latest local session.
+    """讀取 Codex 本機 session 最近幾個檔案尾端的 token_count，取時間戳最新的一筆。
 
-    Each `token_count` record carries `payload.rate_limits.{primary,secondary}`
-    (used_percent + resets_at), so the real 5h/weekly quota is available without
-    the (often 403) network endpoint. Only windows that have not yet reset are
-    returned, so stale readings are dropped rather than shown as current."""
+    檔案修改時間不代表觀測時間（最後寫入的檔案不一定含最新 rate_limits），所以只以
+    token_count 紀錄自身的時間戳比較。每個視窗的 observed_at 取自該筆紀錄。"""
     sessions = codex_home / "sessions"
     if not sessions.exists():
         return None
     try:
-        latest = max(sessions.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, default=None)
-    except (OSError, ValueError):
-        return None
-    if latest is None:
-        return None
-    try:
-        if latest.stat().st_size > _CODEX_LOCAL_EVENT_FILE_MAX_BYTES:
-            return None
+        files = list(sessions.rglob("*.jsonl"))
+        # 候選檔：路徑時間序最新的幾個（新開的 session），加上 mtime 最新的幾個（舊 session
+        # 被 resume 後仍會續寫）。mtime 只用來挑要讀的檔案；勝出者只看 token_count 的時間戳。
+        by_name = sorted(files)[-_CODEX_RECENT_SESSIONS:]
+        by_mtime = sorted(files, key=_mtime_or_zero)[-_CODEX_RECENT_SESSIONS:]
     except OSError:
         return None
+    recent = list(dict.fromkeys([*by_name, *by_mtime]))
 
-    rate_limits: Mapping[str, Any] | None = None
-    try:
-        with latest.open("r", encoding="utf-8", errors="ignore") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                payload = _codex_token_count_payload(record)
-                if not isinstance(payload, Mapping) or payload.get("type") != "token_count":
-                    continue
-                candidate = payload.get("rate_limits")
-                if isinstance(candidate, Mapping):
-                    rate_limits = candidate  # keep the most recent in-file reading
-    except OSError:
+    best: tuple[datetime, Mapping[str, Any]] | None = None
+    for path in recent:
+        try:
+            found = _latest_codex_rate_limits(path)
+        except OSError:
+            continue
+        if found is not None and (best is None or found[0] > best[0]):
+            best = found
+    if best is None:
         return None
 
-    if not isinstance(rate_limits, Mapping):
-        return None
-
+    observed, rate_limits = best
     windows: dict[str, UsageWindow] = {}
     for positional_key, raw in (("five_hour", rate_limits.get("primary")), ("weekly", rate_limits.get("secondary"))):
         key = _codex_window_key(raw, positional_key)
         if key is None:
             continue
-        window = _codex_window(raw, now)
-        if window is not None and window.reset_at is not None and window.reset_at > now:
+        window = _codex_window(raw, now, observed_at=observed)
+        if window is not None:
             windows[key] = window
     return windows or None
 
@@ -492,7 +458,8 @@ def _codex_local_rate_limits(codex_home: Path, now: datetime) -> dict[str, Usage
 # which slot depends on the plan: a weekly-only reading (observed as
 # plan_type=prolite) arrives as `primary: {window_minutes: 10080}` with
 # `secondary: null`. Classify by the declared window length; only readings that
-# omit `window_minutes` (older Codex builds) fall back to slot position.
+# omit the length (older Codex builds) fall back to slot position. The usage
+# endpoint reports the same length as `limit_window_seconds`.
 _CODEX_WINDOW_MINUTES = {300: "five_hour", 10080: "weekly"}
 
 
@@ -500,10 +467,12 @@ def _codex_window_key(raw: Any, positional_key: str) -> str | None:
     if not isinstance(raw, Mapping):
         return None
     window_minutes = raw.get("window_minutes")
-    if window_minutes is None:
+    window_seconds = raw.get("limit_window_seconds")
+    if window_minutes is None and window_seconds is None:
         return positional_key
     try:
-        return _CODEX_WINDOW_MINUTES.get(int(window_minutes))
+        minutes = int(window_minutes) if window_minutes is not None else int(window_seconds) // 60
+        return _CODEX_WINDOW_MINUTES.get(minutes)
     except (TypeError, ValueError):
         return positional_key
 
@@ -520,7 +489,10 @@ def collect_codex(
     token_reader: CodexTokenReader | None = None,
     now: datetime | None = None,
     timezone: str = "Asia/Taipei",
+    thala_quota: ThalaWeeklyQuota | None = None,
 ) -> ProviderSnapshot:
+    """Codex 已用百分比。順序：本機 session 尾端 ∪ Thala 週額度（觀測時間較新者）；
+    兩者都沒有才走網路備援。``local_fallback`` 保留給舊設定檔，已不再以 token 估算。"""
     if not enabled:
         return _unknown_codex()
 
@@ -529,11 +501,19 @@ def collect_codex(
     resolved_fetcher = fetcher or _fetch_codex_usage
     resolved_token_reader = token_reader or _read_codex_token
 
-    # Prefer the trusted quota Codex already wrote locally (correct, no network);
-    # the live usage endpoint is often 403 for non-OAuth/team plans.
-    local_windows = _codex_local_rate_limits(codex_home or paths.codex_root(), resolved_now)
-    if local_windows:
-        return ProviderSnapshot(source_status="fresh", source="api", windows=local_windows)
+    local_windows = _codex_local_rate_limits(codex_home or paths.codex_root(), resolved_now) or {}
+    # 已超過 6 小時的本機讀數不足以擋下網路備援（否則會永遠顯示 `--`）。
+    usable = {
+        key: window
+        for key, window in local_windows.items()
+        if within_observation_expiry(window, resolved_now)
+    }
+    merged = _with_thala_weekly(
+        ProviderSnapshot(source_status="fresh", source="api", windows=usable),
+        _thala_weekly_window(thala_quota, resolved_now),
+    )
+    if merged.windows:
+        return merged
 
     try:
         if not _is_safe_codex_usage_url(usage_url):
@@ -552,31 +532,28 @@ def collect_codex(
         rate_limit = payload.get("rate_limit", payload.get("rateLimit"))
         if not isinstance(rate_limit, Mapping):
             raise ValueError("missing Codex rate limit")
-        five_hour = _codex_window(rate_limit.get("primary_window"), resolved_now)
-        weekly = _codex_window(rate_limit.get("secondary_window"), resolved_now)
-        if five_hour is None or weekly is None:
+        observed = _now_utc()
+        windows: dict[str, UsageWindow] = {}
+        for positional_key, raw in (
+            ("five_hour", rate_limit.get("primary_window")),
+            ("weekly", rate_limit.get("secondary_window")),
+        ):
+            # 依視窗長度分類（與本機一致），只有週額度時 primary 即為 weekly。
+            key = _codex_window_key(raw, positional_key)
+            if key is None:
+                continue
+            window = _codex_window(raw, resolved_now, observed_at=observed)
+            if window is not None:
+                windows[key] = window
+        if not windows:
             raise ValueError("missing Codex quota windows")
-        return ProviderSnapshot(
-            source_status="fresh",
-            source="api",
-            windows={"five_hour": five_hour, "weekly": weekly},
-        )
+        return ProviderSnapshot(source_status="fresh", source="api", windows=windows)
     except Exception:
         pass
 
-    if local_fallback:
-        tokens = _codex_local_token_total(
-            codex_home or paths.codex_root(),
-            now=resolved_now,
-        )
-        if tokens > 0:
-            return ProviderSnapshot(
-                source_status="estimated",
-                source="local_observed",
-                windows={"five_hour": _estimated_window_from_tokens(tokens)},
-                note="local Codex token estimate",
-            )
-
+    if local_windows:
+        # 網路也拿不到時，保留過期的本機讀數（顯示 `--`／舊值標記），比完全沒有資訊好。
+        return ProviderSnapshot(source_status="stale", source="api", windows=local_windows)
     return _unknown_codex()
 
 
@@ -588,41 +565,36 @@ def collect_claude(
     claude_home: Path | None = None,
     now: datetime | None = None,
     timezone: str = "Asia/Taipei",
+    thala_quota: ThalaWeeklyQuota | None = None,
 ) -> ProviderSnapshot:
+    """Claude 已用百分比：statusLine sidecar ∪ Thala 週額度（觀測時間較新者）。
+
+    sidecar 不再以檔案修改時間一刀切：每個視窗依 observed_at 標為舊值或 `--`。
+    ``max_age_seconds`` / ``local_fallback`` 保留給舊設定檔，已不生效。"""
     resolved_now = now or _now_utc().astimezone(_display_zone(timezone))
     sidecar = statusline_sidecar or paths.state_path("cost", "claude_rate_limits.json")
-    if _file_is_fresh(sidecar, max_age_seconds):
-        payload = _read_json_file(sidecar)
-        rate_limits = payload.get("rate_limits") if payload else None
-        if isinstance(rate_limits, Mapping):
-            five_hour = _window_from_rate_limit(rate_limits.get("five_hour"), now=resolved_now)
-            weekly = _window_from_rate_limit(rate_limits.get("seven_day"), now=resolved_now)
-            windows: dict[str, UsageWindow] = {}
-            if five_hour is not None:
-                windows["five_hour"] = five_hour
-            if weekly is not None:
-                windows["weekly"] = weekly
-            if windows:
-                return ProviderSnapshot(source_status="fresh", source="api", windows=windows)
+    local = ProviderSnapshot(
+        source_status="fresh",
+        source="api",
+        windows=_claude_sidecar_windows(sidecar, resolved_now),
+    )
+    merged = _with_thala_weekly(local, _thala_weekly_window(thala_quota, resolved_now))
+    if merged.windows:
+        return merged
 
-    if local_fallback:
-        tokens = _claude_local_token_total(
-            claude_home or paths.claude_root(),
-            now=resolved_now,
+    if not sidecar.exists():
+        note = (
+            f"Claude statusLine sidecar 不存在（{sidecar}）：請在 Claude Code 的 statusLine 指令接上 "
+            "`python -m paulshaclaw.cost.statusline_sidecar`，或以 cost.providers.claude.statusline_sidecar "
+            "指定既有的 sidecar 路徑；設定後下一次 Claude Code 刷新即會寫入 cc 用量"
         )
-        if tokens > 0:
-            return ProviderSnapshot(
-                source_status="estimated",
-                source="local_observed",
-                windows={"five_hour": _estimated_window_from_tokens(tokens)},
-                note="local Claude Code token estimate",
-            )
-
+    else:
+        note = "credentials or trusted quota source unavailable"
     return ProviderSnapshot(
         source_status="unknown",
         source="unknown",
         windows={},
-        note="credentials or trusted quota source unavailable",
+        note=note,
     )
 
 
@@ -649,9 +621,9 @@ def _agy_state_path(state_dir: Path) -> Path:
 #   3. age cap: a `fetched_at` older than `stale_max_age_seconds` renders as
 #      no windows at all (the sidecar file itself is untouched)
 #   4. fresh iff `fetched_at` is within `refresh_seconds` of now, else stale
-#   5. presentation only: a fresh window's already-past reset rolls forward
-#      (zeroed, like `_codex_window`); a stale window's past reset instead
-#      reads "(exp)" rather than rolling forward or showing a dead clock time
+#   5. presentation only (#408): a window whose reset has passed without a
+#      newer observation reads "已重置待更新" — never a fabricated 0%; the
+#      formatter decides that from `observed_at`, not from this module
 _AGY_WINDOW_STEP = {
     "five_hour": timedelta(hours=5),
     "weekly": timedelta(days=7),
@@ -843,36 +815,20 @@ def _agy_render_window(
     reset_at: datetime,
     now: datetime,
     *,
-    roll_forward: bool,
+    observed_at: datetime | None,
 ) -> UsageWindow:
-    """Presentation layer only (step 5): turns a sidecar's *raw* values into
-    a displayable `UsageWindow`. A fresh window (`roll_forward=True`) whose
-    reset has already passed is advanced to the next window and reported as
-    a fresh, unused 0% — mirroring `_codex_window`'s roll-forward. A stale
-    window is never rolled forward — that would fabricate a `0%` the
-    operator would mistake for real data — so its `display_reset` reads
-    "exp" instead of a past clock time when its reset has passed, letting
-    the stale styling on the percent/reset pair carry the "not trustworthy"
-    signal instead."""
-    if roll_forward and reset_at <= now:
-        step = _AGY_WINDOW_STEP.get(window_key, timedelta())
-        if step.total_seconds() > 0:
-            while reset_at <= now:
-                reset_at += step
-            used_percent = 0
-    if not roll_forward and reset_at <= now:
-        display_reset = "exp"
-    else:
-        display_reset = _display_reset(reset_at, now)
+    """把 sidecar 的原始值轉成 `UsageWindow`（#408：不再推定 0%）。已過重置時間的
+    視窗保留原值與原重置時間，由顯示端依 observed_at 顯示「已重置待更新」。"""
     return UsageWindow(
         used_percent=used_percent,
         reset_at=reset_at,
-        display_reset=display_reset,
+        display_reset=_display_reset(reset_at, now),
+        observed_at=observed_at,
     )
 
 
 def _agy_windows_from_sidecar(
-    windows_raw: Mapping[str, Any], now: datetime, *, roll_forward: bool
+    windows_raw: Mapping[str, Any], now: datetime, *, observed_at: datetime | None
 ) -> dict[str, UsageWindow]:
     windows: dict[str, UsageWindow] = {}
     for key in ("five_hour", "weekly"):
@@ -886,7 +842,7 @@ def _agy_windows_from_sidecar(
         reset_at = _parse_reset_value(entry.get("reset_at"), now.tzinfo or ZoneInfo("Asia/Taipei"))
         if reset_at is None:
             continue
-        windows[key] = _agy_render_window(key, used_percent, reset_at, now, roll_forward=roll_forward)
+        windows[key] = _agy_render_window(key, used_percent, reset_at, now, observed_at=observed_at)
     return windows
 
 
@@ -1039,12 +995,11 @@ def _collect_agy_usage(
     # 4. Render straight from the sidecar's windows (spec D) — the same code
     #    path for a CLI-run cycle and a throttled one alike, so there is no
     #    flicker between "this round's subset" and "the cached windows".
-    #    Fresh iff `fetched_at` itself is within `refresh_seconds` of now; a
-    #    fresh window's expired reset rolls forward, a stale one instead
-    #    reads "(exp)" (step 5, in `_agy_render_window`).
+    #    Fresh iff `fetched_at` itself is within `refresh_seconds` of now.
+    #    Every window carries `fetched_at` as its observed_at (#408).
     if windows_raw:
         fresh = fetched_at is not None and 0 <= (resolved_now - fetched_at).total_seconds() < config.refresh_seconds
-        rendered = _agy_windows_from_sidecar(windows_raw, resolved_now, roll_forward=fresh)
+        rendered = _agy_windows_from_sidecar(windows_raw, resolved_now, observed_at=fetched_at)
         if rendered:
             return ProviderSnapshot(
                 source_status="fresh" if fresh else "stale",
@@ -1167,6 +1122,7 @@ def collect_agy(
     reader: Callable[[Path], dict[str, Any] | None] | None = None,
     runner: Callable[..., Any] | None = None,
     sidecar_path: Path | None = None,
+    thala_quota: ThalaWeeklyQuota | None = None,
 ) -> ProviderSnapshot | None:
     """#343 entry point: gate on `effective_enabled` (top-level `enabled` AND,
     when accounts[] is declared, at least one of them enabled), delegate to
@@ -1175,6 +1131,7 @@ def collect_agy(
     accounts are declared, leaving the footer's bare `agy` name unchanged)."""
     if not config.effective_enabled:
         return None
+    resolved_now = now or _now_utc().astimezone(_display_zone(timezone_name))
     snapshot = _collect_agy_usage(
         config,
         now=now,
@@ -1185,6 +1142,7 @@ def collect_agy(
     )
     if snapshot is None:
         return None
+    snapshot = _with_thala_weekly(snapshot, _thala_weekly_window(thala_quota, resolved_now))
     active = config.active_account
     return dataclasses.replace(snapshot, label=active.label if active is not None else None)
 
@@ -1593,7 +1551,18 @@ def collect_copilot(
     )
 
 
-def collect_all(config: CostConfig) -> dict[str, ProviderSnapshot]:
+def collect_all(
+    config: CostConfig,
+    *,
+    thala_quotas: Mapping[str, ThalaWeeklyQuota] | None = None,
+) -> dict[str, ProviderSnapshot]:
+    """收集各 provider。Thala 週額度只讀一次（有期限、失敗即空），分派給 cc/cdx/agy。"""
+    if thala_quotas is None:
+        thala_quotas = fetch_thala_weekly_quotas(
+            enabled=config.thala.enabled,
+            timeout_seconds=config.thala.timeout_seconds,
+        )
+    now = _now_utc().astimezone(_display_zone(config.timezone))
     providers: dict[str, ProviderSnapshot] = {}
     if config.codex.enabled:
         providers["cdx"] = collect_codex(
@@ -1603,6 +1572,8 @@ def collect_all(config: CostConfig) -> dict[str, ProviderSnapshot]:
             max_age_seconds=config.codex.max_age_seconds,
             local_fallback=config.codex.local_fallback,
             timezone=config.timezone,
+            now=now,
+            thala_quota=thala_quotas.get("cdx"),
         )
     if config.claude.enabled:
         providers["cc"] = collect_claude(
@@ -1610,12 +1581,20 @@ def collect_all(config: CostConfig) -> dict[str, ProviderSnapshot]:
             max_age_seconds=config.claude.max_age_seconds,
             local_fallback=config.claude.local_fallback,
             timezone=config.timezone,
+            now=now,
+            thala_quota=thala_quotas.get("cc"),
         )
     copilot = collect_copilot(config)
     if copilot.accounts:
         providers["cpt"] = copilot
     if config.agy.effective_enabled:
-        agy = collect_agy(config.agy, timezone_name=config.timezone)
+        agy = collect_agy(
+            config.agy,
+            timezone_name=config.timezone,
+            now=now,
+            # Thala 只記錄 agy 的 Gemini 模型，另一組額度不能混用。
+            thala_quota=thala_quotas.get("agy") if config.agy.group == "gemini" else None,
+        )
         if agy is not None:
             providers["agy"] = agy
     return providers
@@ -1632,11 +1611,19 @@ def _provider_has_data(provider: ProviderSnapshot) -> bool:
     return any(window.used_percent is not None for window in provider.windows.values())
 
 
+def within_observation_expiry(window: UsageWindow, now: datetime) -> bool:
+    """觀測時間距今在 OBSERVATION_EXPIRE_SECONDS 之內；沒有觀測時間視為過期。"""
+    if window.observed_at is None:
+        return False
+    return (now - window.observed_at).total_seconds() <= OBSERVATION_EXPIRE_SECONDS
+
+
 def carry_forward_degraded(
     new_providers: dict[str, ProviderSnapshot],
     old_providers: Mapping[str, ProviderSnapshot],
     *,
     skip: Iterable[str] = (),
+    now: datetime | None = None,
 ) -> dict[str, ProviderSnapshot]:
     """Keep showing the previous values when a provider returns nothing usable.
 
@@ -1650,9 +1637,20 @@ def carry_forward_degraded(
     (#353), so resurrecting its cached windows here would bypass that age cap and
     the ``exp`` rendering, showing a frozen reset clock indefinitely."""
     skipped = set(skip)
+    resolved_now = now or _now_utc()
     result: dict[str, ProviderSnapshot] = {}
     for name, provider in new_providers.items():
         old = old_providers.get(name)
+        if old is not None:
+            # 沿用的視窗同樣受 6 小時期限限制（#408）：過期的不再帶過來。
+            old = dataclasses.replace(
+                old,
+                windows={
+                    key: window
+                    for key, window in old.windows.items()
+                    if within_observation_expiry(window, resolved_now)
+                },
+            )
         if name == "cpt" and name not in skipped and old is not None:
             # Match current enabled accounts by identity, never copy the old
             # tuple wholesale (it may contain removed or disabled accounts).

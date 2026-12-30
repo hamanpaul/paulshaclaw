@@ -51,17 +51,24 @@ cost:
       #       "five_hour": { "used_percentage": <n>, "resets_at": <ISO8601|epoch> },
       #       "seven_day": { "used_percentage": <n>, "resets_at": <ISO8601|epoch> } } }
       # resets_at accepts ISO8601 (Claude Code's format) or an epoch number; a
-      # window without a parseable reset is dropped. Freshness is by file mtime
-      # vs max_age_seconds below, so (re)write the file on each refresh.
+      # window without a parseable reset is dropped. The ready-made writer stamps
+      # each window with observed_at (#408); a legacy sidecar without it uses the
+      # file's mtime as the observation time. Display rules (all sources): a
+      # reading older than 30 min is marked stale with its age; older than 6 h
+      # shows `--`; a window whose reset has passed shows 已重置待更新 (never 0%).
       # Optional ready-made writer if you don't roll your own:
       #   python -m paulshaclaw.cost.statusline_sidecar   # reads the stdin payload
       statusline_sidecar: ~/.agents/state/cost/claude_rate_limits.json
+      # max_age_seconds / local_fallback: kept for old configs; no longer used
+      # (token-count estimates were removed in #408).
       max_age_seconds: 300
       local_fallback: false
     codex:
       # Trusted source is enabled by default and uses your Codex CLI auth at
       # ~/.codex/auth.json to query the ChatGPT Codex usage endpoint.
       enabled: true
+      # local_fallback: kept for old configs; no longer used (#408 removed the
+      # token-count estimate). Codex's local session tail is always read first.
       local_fallback: false
     agy:
       # Trusted source: agy 的 print-mode 唯讀 slash command，不起 agent turn、
@@ -79,7 +86,7 @@ cost:
       # 新 attempted_at/note，windows/fetched_at 原樣不動（不 merge）。
       # attempted_at 只決定要不要節流；fresh/stale 只看 fetched_at 是否落在
       # refresh_seconds 內。過期視窗只在 fresh 時才於呈現層 roll-forward（不
-      # 影響 sidecar 內容）；stale 時過期視窗不歸零、改印 (exp)。
+      # 影響 sidecar 內容）；過期視窗顯示「已重置待更新」，不推定 0%（#408）。
       # stale_max_age_seconds：fetched_at 比它更舊時該輪不輸出視窗（sidecar
       # 檔仍保留），落到 local_fallback／unknown，note 保留最後失敗原因。
       enabled: false
@@ -103,3 +110,11 @@ cost:
       #   - id: work
       #     label: work
       #     enabled: false
+    thala:
+      # Thala 的 runtime_status.subscription_quotas 週額度（claude／codex／agy 的
+      # weekly_remaining_pct，已用 = 100 - weekly_remaining_pct）。只走既有的唯讀
+      # consumer socket（PSC_THALA_CONSUMER_SOCKET，或 Thala 的標準位置），不新增
+      # 端點、不讀憑證。與本機來源比較觀測時間，採較新者（agy 只限 group: gemini）；Thala 不可用、逾時、欄位
+      # 缺漏或為 null 時略過，不影響其他來源。
+      enabled: true
+      timeout_seconds: 1.0      # 單次收集的總期限（上限 5 秒）

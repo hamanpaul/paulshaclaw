@@ -113,6 +113,16 @@ class AgyProviderConfig:
 
 
 @dataclass(frozen=True)
+class ThalaQuotaConfig:
+    """Thala runtime_status.subscription_quotas 的週額度來源（#408）。
+
+    只走既有唯讀 consumer socket；``timeout_seconds`` 是單次收集的總期限，逾時即略過。"""
+
+    enabled: bool = True
+    timeout_seconds: float = 1.0
+
+
+@dataclass(frozen=True)
 class CostConfig:
     timezone: str = "Asia/Taipei"
     cache_ttl_seconds: int = 120
@@ -125,6 +135,7 @@ class CostConfig:
     claude: ClaudeProviderConfig = field(default_factory=ClaudeProviderConfig)
     codex: CodexProviderConfig = field(default_factory=CodexProviderConfig)
     agy: AgyProviderConfig = field(default_factory=AgyProviderConfig)
+    thala: ThalaQuotaConfig = field(default_factory=ThalaQuotaConfig)
 
 
 def _resolve_config_source(config_path: Path | None) -> Path | None:
@@ -338,6 +349,20 @@ def _parse_agy_provider(raw: Any) -> AgyProviderConfig:
     )
 
 
+def _parse_thala_quota(raw: Any) -> ThalaQuotaConfig:
+    item = _mapping(raw, "config.cost.providers.thala")
+    try:
+        timeout = float(item.get("timeout_seconds", 1.0))
+    except (TypeError, ValueError):
+        timeout = 1.0
+    if not timeout > 0:
+        timeout = 1.0
+    return ThalaQuotaConfig(
+        enabled=_bool_value(item.get("enabled"), default=True),
+        timeout_seconds=min(timeout, 5.0),
+    )
+
+
 def parse_cost_config_payload(payload: dict[str, Any] | None) -> CostConfig:
     if payload is None:
         payload = {}
@@ -350,6 +375,7 @@ def parse_cost_config_payload(payload: dict[str, Any] | None) -> CostConfig:
     claude = _mapping(providers.get("claude"), "config.cost.providers.claude")
     codex = _mapping(providers.get("codex"), "config.cost.providers.codex")
     agy = _mapping(providers.get("agy"), "config.cost.providers.agy")
+    thala = _mapping(providers.get("thala"), "config.cost.providers.thala")
     colors = _mapping(cost.get("colors"), "config.cost.colors")
 
     cache_dir_raw = cost.get("cache_dir")
@@ -368,6 +394,7 @@ def parse_cost_config_payload(payload: dict[str, Any] | None) -> CostConfig:
         claude=_parse_claude_provider(claude),
         codex=_parse_codex_provider(codex),
         agy=_parse_agy_provider(agy),
+        thala=_parse_thala_quota(thala),
         cache_dir=(
             Path(str(cache_dir_raw)).expanduser()
             if cache_dir_raw

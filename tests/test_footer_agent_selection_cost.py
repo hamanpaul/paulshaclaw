@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -34,9 +34,14 @@ from paulshaclaw.cost.models import CopilotAccountUsage, CostSnapshot, ProviderS
 from paulshaclaw.cost.providers import _agy_sidecar_path, _write_agy_sidecar, collect_agy, collect_all
 from paulshaclaw.cost.status import _build_degraded_snapshot, main as status_main
 
+
 # Not a real binary — every agy test injects `runner` so the CLI branch never
 # actually spawns a process; this path only has to be a truthy, non-existent
 # string so `collect_agy` skips its `shutil.which("agy")` PATH lookup too.
+_OBS_NOW = datetime(2026, 4, 29, 14, 50, tzinfo=ZoneInfo("Asia/Taipei"))
+_OBS = _OBS_NOW - timedelta(minutes=5)
+
+
 _FAKE_AGY_CLI_PATH = "/opt/testing/fake-agy"
 
 
@@ -466,7 +471,7 @@ def test_collect_agy_display_reset_uses_configured_timezone_not_utc(tmp_path: Pa
     assert provider.windows["weekly"].display_reset == "14:00"
 
 
-def test_collect_agy_cli_expired_reset_rolls_forward_like_codex(tmp_path: Path) -> None:
+def test_collect_agy_cli_expired_reset_is_not_rolled_forward_to_zero(tmp_path: Path) -> None:
     # #353 review finding 7: a reset already in the past (CLI answered slower
     # than the window rolled over) must advance to the next window and show
     # 0% used, mirroring `_codex_window`'s roll-forward — not a stale ~100%
@@ -482,10 +487,12 @@ def test_collect_agy_cli_expired_reset_rolls_forward_like_codex(tmp_path: Path) 
     assert provider is not None
     five_hour = provider.windows["five_hour"]
     weekly = provider.windows["weekly"]
-    assert five_hour.used_percent == 0
-    assert five_hour.reset_at == datetime(2026, 9, 12, 16, 50, tzinfo=timezone.utc)
-    assert weekly.used_percent == 0
-    assert weekly.reset_at == datetime(2026, 9, 19, 11, 50, tzinfo=timezone.utc)
+    # #408 規則 5：不推定 0%，保留 CLI 讀數與原重置時間（顯示端會標為已重置待更新）。
+    assert five_hour.used_percent == 95
+    assert five_hour.reset_at == datetime(2026, 9, 12, 11, 50, tzinfo=timezone.utc)
+    assert five_hour.observed_at == _AGY_CLI_NOW
+    assert weekly.used_percent == 95
+    assert weekly.reset_at == datetime(2026, 9, 12, 11, 50, tzinfo=timezone.utc)
 
 
 def test_collect_agy_expired_reset_stored_raw_then_failure_shows_exp_not_zero(tmp_path: Path) -> None:
@@ -511,8 +518,8 @@ def test_collect_agy_expired_reset_stored_raw_then_failure_shows_exp_not_zero(tm
     assert first is not None
     assert first.source_status == "fresh"
     # Rendered: rolled forward to a fresh, unused window.
-    assert first.windows["five_hour"].used_percent == 0
-    assert first.windows["five_hour"].reset_at != original_reset_at
+    assert first.windows["five_hour"].used_percent == 95
+    assert first.windows["five_hour"].reset_at == original_reset_at
 
     raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
     # Stored: the CLI's raw reading — expired reset, 95% used — untouched.
@@ -531,7 +538,7 @@ def test_collect_agy_expired_reset_stored_raw_then_failure_shows_exp_not_zero(tm
     # Back to the raw, never-fabricated value — not the 0% cycle 1 rendered.
     assert second.windows["five_hour"].used_percent == 95
     assert second.windows["five_hour"].reset_at == original_reset_at
-    assert second.windows["five_hour"].display_reset == "exp"
+    assert second.windows["five_hour"].observed_at is not None
 
 
 def test_collect_agy_stale_beyond_stale_max_age_drops_windows_but_keeps_note(tmp_path: Path) -> None:
@@ -1365,8 +1372,13 @@ def test_collect_agy_cli_partial_success_after_full_success_keeps_previous_windo
     assert second.windows["weekly"].used_percent == 68
     assert second.windows["five_hour"].reset_at == five_hour_reset_at
     assert second.windows["weekly"].reset_at == weekly_reset_at
-    assert second.windows["five_hour"].display_reset == "exp"
-    assert second.windows["weekly"].display_reset == "exp"
+    # #408：讀數觀測於 t0，三天後已超過 6 小時 → `--`，不得呈現舊的 10%／68%，也不得推定 0%。
+    rendered = format_footer(
+        CostSnapshot(generated_at=t_plus_3d, timezone="UTC", cache_status="fresh", providers={"agy": second}),
+        use_tmux_style=False,
+        now=t_plus_3d + timedelta(seconds=30),
+    )
+    assert rendered == "agy~ 5h:-- wk:-- "
     assert set(second.windows) == {"five_hour", "weekly"}
 
     third = collect_agy(
@@ -1384,7 +1396,7 @@ def test_collect_agy_cli_partial_success_after_full_success_keeps_previous_windo
     assert third.source_status == "stale"
     assert third.windows["five_hour"].used_percent == 10
     assert third.windows["weekly"].used_percent == 68
-    assert third.windows["weekly"].display_reset == "exp"
+    assert third.windows["weekly"].observed_at is not None
     assert set(third.windows) == set(second.windows)
 
 
@@ -1616,7 +1628,7 @@ def test_collect_all_passes_config_timezone_to_agy(collect_agy_mock) -> None:
 
     collect_all(cfg)
 
-    collect_agy_mock.assert_called_once_with(cfg.agy, timezone_name="UTC")
+    collect_agy_mock.assert_called_once_with(cfg.agy, timezone_name="UTC", now=ANY, thala_quota=None)
 
 
 def test_format_footer_renders_agy_variants() -> None:
@@ -1681,11 +1693,11 @@ def test_format_footer_renders_agy_variants() -> None:
         ),
     )
 
-    assert "agy ~42" in format_footer(_agy_snapshot(percent), use_tmux_style=False)
-    assert "agy 17%" in format_footer(_agy_snapshot(api_percent), use_tmux_style=False)
-    assert "agy ~120" in format_footer(_agy_snapshot(estimate), use_tmux_style=False)
-    assert "agy ?" in format_footer(_agy_snapshot(unknown), use_tmux_style=False)
-    assert "agy ∞" in format_footer(_agy_snapshot(unlimited), use_tmux_style=False)
+    assert "agy ~42" in format_footer(_agy_snapshot(percent), use_tmux_style=False, now=_OBS_NOW)
+    assert "agy 17%" in format_footer(_agy_snapshot(api_percent), use_tmux_style=False, now=_OBS_NOW)
+    assert "agy ~120" in format_footer(_agy_snapshot(estimate), use_tmux_style=False, now=_OBS_NOW)
+    assert "agy ?" in format_footer(_agy_snapshot(unknown), use_tmux_style=False, now=_OBS_NOW)
+    assert "agy ∞" in format_footer(_agy_snapshot(unlimited), use_tmux_style=False, now=_OBS_NOW)
     assert percent.to_jsonable()["source"] == "local_observed"
 
 
@@ -1694,8 +1706,8 @@ def _agy_window_provider() -> ProviderSnapshot:
         source_status="fresh",
         source="cli",
         windows={
-            "five_hour": UsageWindow(used_percent=0, reset_at=None, display_reset="30m"),
-            "weekly": UsageWindow(used_percent=32, reset_at=None, display_reset="2d"),
+            "five_hour": UsageWindow(observed_at=_OBS, used_percent=0, reset_at=None, display_reset="30m"),
+            "weekly": UsageWindow(observed_at=_OBS, used_percent=32, reset_at=None, display_reset="2d"),
         },
     )
 
@@ -1703,7 +1715,7 @@ def _agy_window_provider() -> ProviderSnapshot:
 def test_format_footer_renders_agy_windows_like_cdx_cc() -> None:
     # #353: once `windows` is populated, agy renders via `_format_window_provider`
     # (same 5h/wk shape as cdx/cc) instead of the accounts-based `agy N%` form.
-    footer = format_footer(_agy_snapshot(_agy_window_provider()), use_tmux_style=False)
+    footer = format_footer(_agy_snapshot(_agy_window_provider()), use_tmux_style=False, now=_OBS_NOW)
 
     assert "agy 5h:0%(30m) wk:32%(2d)" in footer
 
@@ -1717,7 +1729,7 @@ def test_format_cockpit_rest_renders_agy_windows() -> None:
     # five_hour-vs-weekly positions), not just the "5h:"/"wk:" labels — a
     # mutation that swapped the two windows' values, or the reset labels,
     # would otherwise pass silently.
-    rest = format_cockpit_rest(_agy_snapshot(_agy_window_provider()))
+    rest = format_cockpit_rest(_agy_snapshot(_agy_window_provider()), now=_OBS_NOW)
 
     expected_tmux = (
         f"agy 5h:{_tmux_segment('0%', 'low')}{_tmux_segment('(30m)', 'neutral')} "
@@ -1750,7 +1762,7 @@ def test_format_cockpit_rest_renders_agy_accounts_without_windows() -> None:
     # keep rendering the accounts form (`agy ~N`) rather than degrading to the
     # windows form's `5h:-- wk:--` — a mutation that made the window branch
     # unconditional passed every other existing test here.
-    rest = format_cockpit_rest(_agy_snapshot(_agy_account_provider(70)))
+    rest = format_cockpit_rest(_agy_snapshot(_agy_account_provider(70)), now=_OBS_NOW)
 
     assert "5h:" not in rest
     assert "wk:" not in rest
@@ -1763,7 +1775,7 @@ def test_format_cockpit_rest_renders_agy_unknown_without_windows_or_accounts() -
     # direct assertion on format_cockpit_rest's full rendered string.
     unknown = ProviderSnapshot(source_status="unknown", source="unknown", accounts=())
 
-    rest = format_cockpit_rest(_agy_snapshot(unknown))
+    rest = format_cockpit_rest(_agy_snapshot(unknown), now=_OBS_NOW)
 
     assert rest == tmux_to_ansi_fg(f"agy {_tmux_segment('?', 'neutral')}")
 
@@ -1777,7 +1789,7 @@ def test_build_degraded_snapshot_omits_disabled_codex_provider() -> None:
     )
 
     assert "cdx" not in snapshot.providers
-    assert format_footer(snapshot, use_tmux_style=False) == "cc 5h:-- wk:-- "
+    assert format_footer(snapshot, use_tmux_style=False, now=_OBS_NOW) == "cc 5h:-- wk:-- "
 
 
 def test_status_main_omits_disabled_codex_from_cached_snapshot(tmp_path: Path) -> None:
@@ -1828,6 +1840,6 @@ def test_sample_yaml_footer_snapshot_matches_main_baseline() -> None:
     config = load_cost_config(config_path=SAMPLE_CONFIG_PATH)
     snapshot = _build_degraded_snapshot(config)
 
-    assert format_footer(snapshot, use_tmux_style=False) == (
+    assert format_footer(snapshot, use_tmux_style=False, now=_OBS_NOW) == (
         "cdx 5h:-- wk:-- | cc 5h:-- wk:-- | cpt -- "
     )

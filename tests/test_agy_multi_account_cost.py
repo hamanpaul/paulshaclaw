@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -36,6 +36,7 @@ from paulshaclaw.cost.providers import (
     collect_all,
 )
 from paulshaclaw.cost.status import (
+
     _build_degraded_snapshot,
     _filter_snapshot_by_enabled,
     _mark_snapshot_stale,
@@ -43,6 +44,10 @@ from paulshaclaw.cost.status import (
 
 # 不是真正的執行檔——每個測試都注入 `runner`，所以永遠不會走到
 # `shutil.which("agy")` 這條 PATH 查找路徑。
+_OBS_NOW = datetime(2026, 4, 29, 14, 50, tzinfo=timezone(timedelta(hours=8)))
+_OBS = _OBS_NOW - timedelta(minutes=5)
+
+
 _FAKE_AGY_CLI_PATH = "/opt/testing/fake-agy-343"
 _NOW = datetime(2026, 9, 13, 9, 0, tzinfo=timezone.utc)
 
@@ -380,13 +385,13 @@ def test_carry_forward_degraded_preserves_label_in_general_path() -> None:
         "agy": ProviderSnapshot(
             source_status="fresh",
             source="cli",
-            windows={"five_hour": UsageWindow(used_percent=10, reset_at=None, display_reset="1h")},
+            windows={"five_hour": UsageWindow(observed_at=_OBS, used_percent=10, reset_at=None, display_reset="1h")},
             label="work",
         )
     }
     new = {"agy": ProviderSnapshot(source_status="unknown", source="unknown", windows={}, accounts=())}
 
-    merged = carry_forward_degraded(new, old)
+    merged = carry_forward_degraded(new, old, now=_OBS_NOW)
 
     assert merged["agy"].source_status == "stale"
     assert merged["agy"].label == "work"
@@ -440,8 +445,8 @@ def _labeled_window_snapshot(*, label: str | None, source_status: str = "fresh")
         source_status=source_status,
         source="cli",
         windows={
-            "five_hour": UsageWindow(used_percent=0, reset_at=None, display_reset="30m"),
-            "weekly": UsageWindow(used_percent=32, reset_at=None, display_reset="2d"),
+            "five_hour": UsageWindow(observed_at=_OBS, used_percent=0, reset_at=None, display_reset="30m"),
+            "weekly": UsageWindow(observed_at=_OBS, used_percent=32, reset_at=None, display_reset="2d"),
         },
         label=label,
     )
@@ -453,15 +458,14 @@ def test_agy_name_omits_slash_when_label_is_none() -> None:
 
 
 def test_format_footer_agy_label_variants_no_windows() -> None:
-    unknown = format_footer(_cost_snapshot(_labeled_account_snapshot(label="work")), use_tmux_style=False)
+    unknown = format_footer(_cost_snapshot(_labeled_account_snapshot(label="work")), use_tmux_style=False, now=_OBS_NOW)
     assert "agy/work ?" in unknown
 
     api_percent = format_footer(
         _cost_snapshot(
             _labeled_account_snapshot(label="work", percent_used=42, source="api", account_source="api")
         ),
-        use_tmux_style=False,
-    )
+        use_tmux_style=False, now=_OBS_NOW)
     assert "agy/work 42%" in api_percent
 
     local_observed = format_footer(
@@ -473,32 +477,30 @@ def test_format_footer_agy_label_variants_no_windows() -> None:
                 account_source="local_observed",
             )
         ),
-        use_tmux_style=False,
-    )
+        use_tmux_style=False, now=_OBS_NOW)
     assert "agy/work ~70" in local_observed
 
 
 def test_format_footer_agy_label_none_matches_existing_bare_literal() -> None:
-    unknown = format_footer(_cost_snapshot(_labeled_account_snapshot(label=None)), use_tmux_style=False)
+    unknown = format_footer(_cost_snapshot(_labeled_account_snapshot(label=None)), use_tmux_style=False, now=_OBS_NOW)
     assert "agy ?" in unknown
     assert "agy/" not in unknown
 
 
 def test_format_footer_agy_label_prefixes_window_segment() -> None:
-    footer = format_footer(_cost_snapshot(_labeled_window_snapshot(label="work")), use_tmux_style=False)
+    footer = format_footer(_cost_snapshot(_labeled_window_snapshot(label="work")), use_tmux_style=False, now=_OBS_NOW)
     assert "agy/work 5h:0%(30m) wk:32%(2d)" in footer
 
 
 def test_format_footer_agy_label_stale_window_gets_tilde_suffix() -> None:
     footer = format_footer(
         _cost_snapshot(_labeled_window_snapshot(label="work", source_status="stale")),
-        use_tmux_style=False,
-    )
+        use_tmux_style=False, now=_OBS_NOW)
     assert "agy/work~ 5h:" in footer
 
 
 def test_format_cockpit_rest_includes_labeled_agy_segment() -> None:
-    rest = format_cockpit_rest(_cost_snapshot(_labeled_window_snapshot(label="work")))
+    rest = format_cockpit_rest(_cost_snapshot(_labeled_window_snapshot(label="work")), now=_OBS_NOW)
     assert "agy/work" in rest
 
 
@@ -507,8 +509,7 @@ def test_format_cockpit_rest_no_windows_branch_passes_through_label() -> None:
     # `_format_agy_provider`）真的把 label 透傳進 segment 名稱，而不只是
     # `format_footer` 有做——整串比對含 ANSI 前景色轉換的最終輸出。
     rest = format_cockpit_rest(
-        _cost_snapshot(ProviderSnapshot(source_status="unknown", label="work"))
-    )
+        _cost_snapshot(ProviderSnapshot(source_status="unknown", label="work")), now=_OBS_NOW)
     assert rest == "agy/work \033[38;5;245m?\033[0m"
 
 
@@ -579,7 +580,7 @@ def test_filter_snapshot_by_enabled_relabels_cached_agy_to_active_account() -> N
             "agy": ProviderSnapshot(
                 source_status="fresh",
                 source="cli",
-                windows={"five_hour": UsageWindow(used_percent=1, reset_at=None, display_reset="1h")},
+                windows={"five_hour": UsageWindow(observed_at=_OBS, used_percent=1, reset_at=None, display_reset="1h")},
                 label="a",
             )
         },
