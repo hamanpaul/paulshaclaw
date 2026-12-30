@@ -1243,3 +1243,62 @@ def test_view_without_derived_time_keeps_missing_freshness_when_aged():
     aged = view.with_ages_at(1_090)
     assert [_claim(aged, name).freshness for name in ("claim-min", "claim-a")] == [f"推導 {MISSING}", "推導 1m前"]
     assert aged.fetched_unix == view.fetched_unix == 1_005
+
+
+# -- 兩個 repo 共用分支名：各列只顯示自己的 repo、工作與受阻原因（JOBS 回歸） ------------------
+
+
+def _row_text(spec) -> str:
+    return "".join(text for text, _ in spec.segments)
+
+
+@pytest.mark.parametrize("width", [120, 200])
+def test_same_branch_name_in_two_repos_never_crosses_rows(width):
+    """兩個 repo 都用 feature/7-shared-branch：每個 claim 的主列與子列只能出現自己的 repo、
+    job 與受阻原因，另一個 repo 的內容不得串進同一列。"""
+    shared_branch = "feature/7-shared-branch"
+    details = {
+        JobRef("job-alpha-1", 1): JobDetail(JobRef("job-alpha-1", 1), "build", "builder", "codex/m-alpha", "launched", True, None),
+        JobRef("job-beta-2", 2): JobDetail(JobRef("job-beta-2", 2), "review", "reviewer", "claude/m-beta", "launched", True, None),
+    }
+    view = jobs_view_from(
+        [
+            claim_status(
+                "claim-alpha-7",
+                repo="owner/alpha-repo",
+                target_branch=shared_branch,
+                derived_unix=1_000,
+                running_jobs=[{"job": "job-alpha-1", "attempt": 1}],
+                rendered={"actions": ["受阻：等待 alpha 授權版本變更"], "blocked_reasons": [NO_LEGAL_PATH]},
+            ),
+            claim_status(
+                "claim-beta-7",
+                repo="owner/beta-repo",
+                target_branch=shared_branch,
+                derived_unix=1_000,
+                pending_launch=[{"job": "job-beta-2", "attempt": 2}],
+                rendered={"actions": ["受阻：等待 beta 上游 CI 結果"], "blocked_reasons": [NO_LEGAL_PATH]},
+            ),
+        ],
+        details=details,
+        now=1_090,
+    )
+    rows = {spec.key: spec for spec in build_claim_nodes(view, width)}
+    alpha, beta = rows["claim-alpha-7"], rows["claim-beta-7"]
+
+    # 主列：自己的 repo、claim、共用分支與推導時間都在；另一庫的名稱與 claim 不在。
+    alpha_row, beta_row = _row_text(alpha), _row_text(beta)
+    assert "alpha-repo" in alpha_row and "claim-alpha-7" in alpha_row and shared_branch in alpha_row
+    assert "beta" not in alpha_row and "claim-beta-7" not in alpha_row
+    assert "beta-repo" in beta_row and "claim-beta-7" in beta_row and shared_branch in beta_row
+    assert "alpha" not in beta_row and "claim-alpha-7" not in beta_row
+
+    # 子列：自己的 job、stage／persona／model 與原因可見；另一庫的 job 與原因不在這棵子樹。
+    alpha_children = [_text(child) for child in alpha.children]
+    beta_children = [_text(child) for child in beta.children]
+    assert "• 執行中 job-alpha-1#1 · build · builder · codex/m-alpha" in alpha_children
+    assert "↳ 受阻：等待 alpha 授權版本變更" in alpha_children
+    assert not any("beta" in text or "job-beta-2" in text or "m-beta" in text for text in alpha_children)
+    assert "• 等待啟動 job-beta-2#2 · review · reviewer · claude/m-beta" in beta_children
+    assert "↳ 受阻：等待 beta 上游 CI 結果" in beta_children
+    assert not any("alpha" in text or "job-alpha-1" in text or "m-alpha" in text for text in beta_children)
