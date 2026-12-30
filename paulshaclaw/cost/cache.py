@@ -75,6 +75,7 @@ def _load_window(raw: Any) -> UsageWindow:
         used_percent=used_percent,
         reset_at=_parse_dt(raw.get("reset_at")),
         display_reset=display_reset,
+        observed_at=_parse_dt(raw.get("observed_at")),
     )
 
 

@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from zoneinfo import ZoneInfo
 
 from paulshaclaw.cost import __main__ as cost_cli
@@ -38,10 +38,8 @@ from paulshaclaw.cost.models import (
     UsageWindow,
 )
 from paulshaclaw.cost.providers import (
-    _claude_local_token_total,
-    _claude_message_token_total,
+
     _codex_local_rate_limits,
-    _codex_local_token_total,
     _fetch_copilot_quota,
     _read_local_observed_metrics,
     _read_local_observed_total,
@@ -52,6 +50,10 @@ from paulshaclaw.cost.providers import (
     collect_codex,
     collect_copilot,
 )
+
+
+_OBS_NOW = datetime(2026, 4, 29, 14, 50, tzinfo=ZoneInfo("Asia/Taipei"))
+_OBS = _OBS_NOW - timedelta(minutes=5)
 
 
 class Stage8ModelFormatterTests(unittest.TestCase):
@@ -66,11 +68,13 @@ class Stage8ModelFormatterTests(unittest.TestCase):
                     source="api",
                     windows={
                         "five_hour": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=18,
                             reset_at=datetime(2026, 4, 29, 15, 21, tzinfo=ZoneInfo("Asia/Taipei")),
                             display_reset="15:21",
                         ),
                         "weekly": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=41,
                             reset_at=datetime(2026, 5, 2, 10, 0, tzinfo=ZoneInfo("Asia/Taipei")),
                             display_reset="3d",
@@ -116,11 +120,13 @@ class Stage8ModelFormatterTests(unittest.TestCase):
                     source_status="fresh",
                     windows={
                         "five_hour": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=18,
                             reset_at=datetime(2026, 4, 29, 15, 21, tzinfo=ZoneInfo("Asia/Taipei")),
                             display_reset="15:21",
                         ),
                         "weekly": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=41,
                             reset_at=datetime(2026, 5, 2, 10, 0, tzinfo=ZoneInfo("Asia/Taipei")),
                             display_reset="3d",
@@ -138,7 +144,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot, use_tmux_style=False)
+        footer = format_footer(snapshot, use_tmux_style=False, now=_OBS_NOW)
 
         self.assertIn("cdx 5h:18%(15:21) wk:41%(3d)", footer)
         self.assertIn("cc 5h:-- wk:--", footer)
@@ -153,7 +159,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             providers={"cdx": ProviderSnapshot(source_status="stale", windows={})},
         )
 
-        self.assertIn("cdx~", format_footer(snapshot, use_tmux_style=False))
+        self.assertIn("cdx~", format_footer(snapshot, use_tmux_style=False, now=_OBS_NOW))
 
     def test_footer_marks_estimated_provider_with_question_suffix(self) -> None:
         snapshot = CostSnapshot(
@@ -165,6 +171,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
                     source_status="estimated",
                     windows={
                         "five_hour": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=35,
                             reset_at=None,
                             display_reset="2h",
@@ -174,7 +181,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot, use_tmux_style=False)
+        footer = format_footer(snapshot, use_tmux_style=False, now=_OBS_NOW)
 
         self.assertIn("cc? 5h:35%(2h) wk:--", footer)
 
@@ -188,6 +195,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
                     source_status="estimated",
                     windows={
                         "five_hour": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=91,
                             reset_at=None,
                             display_reset="1h",
@@ -197,7 +205,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot)
+        footer = format_footer(snapshot, now=_OBS_NOW)
 
         self.assertIn("cdx?", footer)
         self.assertIn("#[fg=magenta]91%#[default]#[fg=colour245](1h)#[default]", footer)
@@ -227,7 +235,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot)
+        footer = format_footer(snapshot, now=_OBS_NOW)
 
         self.assertIn("agy #[fg=colour208]~70#[default]", footer)
 
@@ -255,7 +263,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot)
+        footer = format_footer(snapshot, now=_OBS_NOW)
 
         self.assertIn("agy #[fg=magenta]~70#[default]", footer)
 
@@ -281,7 +289,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot)
+        footer = format_footer(snapshot, now=_OBS_NOW)
 
         self.assertIn("cpt? #[fg=magenta]724#[default]", footer)
         self.assertNotIn("haman", footer)
@@ -317,7 +325,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot)
+        footer = format_footer(snapshot, now=_OBS_NOW)
 
         self.assertIn("cpt #[fg=colour33]42#[default]", footer)
         self.assertNotIn("cpt?", footer)
@@ -333,11 +341,13 @@ class Stage8ModelFormatterTests(unittest.TestCase):
                     source_status="fresh",
                     windows={
                         "five_hour": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=18,
                             reset_at=datetime(2026, 4, 29, 15, 21, tzinfo=ZoneInfo("Asia/Taipei")),
                             display_reset="15:21",
                         ),
                         "weekly": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=91,
                             reset_at=datetime(2026, 5, 2, 10, 0, tzinfo=ZoneInfo("Asia/Taipei")),
                             display_reset="3d",
@@ -354,7 +364,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot)
+        footer = format_footer(snapshot, now=_OBS_NOW)
 
         self.assertIn("#[fg=colour33]18%#[default]#[fg=colour245](15:21)#[default]", footer)
         self.assertIn("#[fg=red]91%#[default]#[fg=colour245](3d)#[default]", footer)
@@ -373,7 +383,7 @@ class Stage8ModelFormatterTests(unittest.TestCase):
             },
         )
 
-        footer = format_footer(snapshot, use_tmux_style=False)
+        footer = format_footer(snapshot, use_tmux_style=False, now=_OBS_NOW)
 
         self.assertNotIn("cpt", footer)
         self.assertEqual(footer, "cdx 5h:-- wk:-- ")
@@ -1152,12 +1162,12 @@ class Stage8ConfigProviderTests(unittest.TestCase):
 
         # Both accounts are healthy: retain the default primary, with its label
         # so an alert-driven selection remains distinguishable.
-        plain = format_footer(snapshot, use_tmux_style=False)
+        plain = format_footer(snapshot, use_tmux_style=False, now=_OBS_NOW)
         self.assertIn("cpt 21%", plain)
         self.assertNotIn("arc", plain)
         self.assertNotIn("∞", plain)
 
-        styled = format_footer(snapshot, use_tmux_style=True)
+        styled = format_footer(snapshot, use_tmux_style=True, now=_OBS_NOW)
         self.assertIn("cpt #[fg=colour33]21%#[default]", styled)  # 21% -> low -> blue
         self.assertNotIn("∞", styled)
 
@@ -1171,6 +1181,7 @@ class Stage8ConfigProviderTests(unittest.TestCase):
                     source_status="stale",
                     windows={
                         "five_hour": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=61,
                             reset_at=datetime(2026, 6, 9, 17, 40, tzinfo=ZoneInfo("Asia/Taipei")),
                             display_reset="17:40",
@@ -1180,7 +1191,7 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             },
         )
 
-        styled = format_footer(snapshot, use_tmux_style=True)
+        styled = format_footer(snapshot, use_tmux_style=True, now=_OBS_NOW)
         # kept value carries the stale (light-green) background; reset time too.
         self.assertIn("cc~", styled)
         self.assertIn("#[fg=colour33,bg=colour22]61%#[default]", styled)
@@ -1191,14 +1202,14 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             "cc": ProviderSnapshot(
                 source_status="fresh",
                 windows={
-                    "five_hour": UsageWindow(used_percent=61, reset_at=None, display_reset="17:40"),
+                    "five_hour": UsageWindow(observed_at=_OBS, used_percent=61, reset_at=None, display_reset="17:40"),
                 },
             ),
         }
         # this cycle cc came back empty (e.g. sidecar went stale)
         new = {"cc": ProviderSnapshot(source_status="unknown", windows={})}
 
-        merged = carry_forward_degraded(new, old)
+        merged = carry_forward_degraded(new, old, now=_OBS_NOW)
 
         self.assertEqual(merged["cc"].source_status, "stale")
         self.assertEqual(merged["cc"].windows["five_hour"].used_percent, 61)
@@ -1209,12 +1220,12 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             "agy": ProviderSnapshot(
                 source_status="fresh",
                 source="cli",
-                windows={"five_hour": UsageWindow(used_percent=10, reset_at=None, display_reset="7h")},
+                windows={"five_hour": UsageWindow(observed_at=_OBS, used_percent=10, reset_at=None, display_reset="7h")},
             ),
             "cc": ProviderSnapshot(
                 source_status="fresh",
                 source="statusline",
-                windows={"five_hour": UsageWindow(used_percent=20, reset_at=None, display_reset="1h")},
+                windows={"five_hour": UsageWindow(observed_at=_OBS, used_percent=20, reset_at=None, display_reset="1h")},
             ),
         }
         new = {
@@ -1222,7 +1233,7 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             "cc": ProviderSnapshot(source_status="unknown", source="unknown", windows={}),
         }
 
-        merged = carry_forward_degraded(new, old, skip=("agy",))
+        merged = carry_forward_degraded(new, old, skip=("agy",), now=_OBS_NOW)
 
         assert merged["agy"] is new["agy"]
         assert merged["agy"].windows == {}
@@ -1266,17 +1277,17 @@ class Stage8ConfigProviderTests(unittest.TestCase):
         old = {
             "cc": ProviderSnapshot(
                 source_status="stale",
-                windows={"five_hour": UsageWindow(used_percent=61, reset_at=None, display_reset="17:40")},
+                windows={"five_hour": UsageWindow(observed_at=_OBS, used_percent=61, reset_at=None, display_reset="17:40")},
             ),
         }
         new = {
             "cc": ProviderSnapshot(
                 source_status="fresh",
-                windows={"five_hour": UsageWindow(used_percent=12, reset_at=None, display_reset="18:10")},
+                windows={"five_hour": UsageWindow(observed_at=_OBS, used_percent=12, reset_at=None, display_reset="18:10")},
             ),
         }
 
-        merged = carry_forward_degraded(new, old)
+        merged = carry_forward_degraded(new, old, now=_OBS_NOW)
 
         self.assertEqual(merged["cc"].source_status, "fresh")
         self.assertEqual(merged["cc"].windows["five_hour"].used_percent, 12)
@@ -1533,6 +1544,8 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             max_age_seconds=12,
             local_fallback=True,
             timezone="UTC",
+            now=ANY,
+            thala_quota=None,
         )
         codex.assert_called_once_with(
             enabled=True,
@@ -1541,6 +1554,8 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             max_age_seconds=34,
             local_fallback=True,
             timezone="UTC",
+            now=ANY,
+            thala_quota=None,
         )
 
     def test_collect_codex_does_not_estimate_missing_quota_windows(self) -> None:
@@ -1583,6 +1598,7 @@ class Stage8ConfigProviderTests(unittest.TestCase):
         now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         epoch = int(now.timestamp())
         record = {
+            "timestamp": "2026-04-29T06:59:00Z",
             "type": "event_msg",
             "payload": {
                 "type": "token_count",
@@ -1620,6 +1636,7 @@ class Stage8ConfigProviderTests(unittest.TestCase):
         now = datetime(2026, 9, 14, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         epoch = int(now.timestamp())
         record = {
+            "timestamp": "2026-09-14T06:59:00Z",
             "payload": {
                 "type": "token_count",
                 "rate_limits": {
@@ -1645,6 +1662,7 @@ class Stage8ConfigProviderTests(unittest.TestCase):
         now = datetime(2026, 9, 14, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         epoch = int(now.timestamp())
         record = {
+            "timestamp": "2026-09-14T06:59:00Z",
             "payload": {
                 "type": "token_count",
                 "rate_limits": {
@@ -1662,40 +1680,47 @@ class Stage8ConfigProviderTests(unittest.TestCase):
         self.assertEqual(set(windows), {"weekly"})
         self.assertEqual(windows["weekly"].used_percent, 12)
 
-    def test_codex_local_rate_limits_skip_oversize_latest_session(self) -> None:
+    def test_codex_local_rate_limits_pick_newest_observation_not_newest_mtime(self) -> None:
+        # #408：最後寫入（mtime 最新）的檔案不代表最新觀測；以 token_count 的時間戳比較。
         now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         epoch = int(now.timestamp())
-        record = {
-            "payload": {
-                "type": "token_count",
-                "rate_limits": {
-                    "primary": {"used_percent": 61.0, "resets_at": epoch + 3600},
-                    "secondary": {"used_percent": 10.0, "resets_at": epoch + 7 * 86400},
+
+        def record(stamp: str, used: float) -> str:
+            return json.dumps({
+                "timestamp": stamp,
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "primary": {"used_percent": used, "resets_at": epoch + 3600},
+                        "secondary": {"used_percent": used / 10, "resets_at": epoch + 7 * 86400},
+                    },
                 },
-            }
-        }
+            }) + "\n"
+
         with self.scratch_tempdir() as tmpdir:
             sessions = Path(tmpdir) / "sessions"
             sessions.mkdir(parents=True)
-            stale = sessions / "stale.jsonl"
-            stale.write_text(json.dumps(record) + "\n", encoding="utf-8")
-            latest = sessions / "latest.jsonl"
-            latest.write_text((json.dumps(record) + "\n") * 2, encoding="utf-8")
-            os.utime(stale, (epoch - 60, epoch - 60))
-            os.utime(latest, (epoch, epoch))
+            newer_observation = sessions / "rollout-a.jsonl"
+            newer_observation.write_text(record("2026-04-29T06:59:00Z", 61.0), encoding="utf-8")
+            last_written = sessions / "rollout-b.jsonl"
+            last_written.write_text(record("2026-04-29T06:30:00Z", 5.0), encoding="utf-8")
+            os.utime(newer_observation, (epoch - 600, epoch - 600))
+            os.utime(last_written, (epoch, epoch))
 
-            with patch("paulshaclaw.cost.providers._CODEX_LOCAL_EVENT_FILE_MAX_BYTES", 120, create=True):
-                self.assertIsNone(_codex_local_rate_limits(Path(tmpdir), now))
+            windows = _codex_local_rate_limits(Path(tmpdir), now)
 
-    def test_collect_codex_drops_already_reset_local_window(self) -> None:
+        self.assertEqual(windows["five_hour"].used_percent, 61)
+        self.assertEqual(windows["five_hour"].observed_at, datetime(2026, 4, 29, 6, 59, tzinfo=ZoneInfo("UTC")))
+
+    def test_collect_codex_keeps_already_reset_local_window_for_display(self) -> None:
+        # #408 規則 5：已過重置時間不推定 0%，保留原值與觀測時間，由顯示端標為「已重置待更新」。
         now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         epoch = int(now.timestamp())
         record = {
+            "timestamp": "2026-04-29T06:00:00Z",
             "payload": {
                 "type": "token_count",
                 "rate_limits": {
-                    # primary reset (past) and no window_minutes -> can't roll
-                    # forward, so it is dropped; secondary still valid.
                     "primary": {"used_percent": 61.0, "resets_at": epoch - 60},
                     "secondary": {"used_percent": 10.0, "resets_at": epoch + 7 * 86400},
                 },
@@ -1708,16 +1733,18 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             provider = collect_codex(enabled=True, codex_home=Path(tmpdir), now=now)
 
         self.assertEqual(provider.source_status, "fresh")
-        self.assertNotIn("five_hour", provider.windows)
+        self.assertEqual(provider.windows["five_hour"].used_percent, 61)
+        self.assertEqual(provider.windows["five_hour"].reset_at, datetime.fromtimestamp(epoch - 60, ZoneInfo("Asia/Taipei")))
+        self.assertIsNotNone(provider.windows["five_hour"].observed_at)
         self.assertEqual(provider.windows["weekly"].used_percent, 10)
+        self.assertIn("已重置待更新", format_footer(CostSnapshot(now, "Asia/Taipei", "fresh", {"cdx": provider}), use_tmux_style=False, now=now))
 
-    def test_collect_codex_rolls_reset_window_forward_to_zero(self) -> None:
-        # Real Codex readings carry window_minutes: when the 5h window has reset
-        # (Codex unused for a while) we report a live 0% with the next boundary,
-        # rather than dropping it to `--`.
+    def test_collect_codex_reset_window_is_not_rolled_forward_to_zero(self) -> None:
+        # #408 規則 5：Codex 5h 視窗已重置、之後沒有新觀測 → 顯示「已重置待更新」，不是 0%。
         now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         epoch = int(now.timestamp())
         record = {
+            "timestamp": "2026-04-29T04:00:00Z",
             "payload": {
                 "type": "token_count",
                 "rate_limits": {
@@ -1732,25 +1759,40 @@ class Stage8ConfigProviderTests(unittest.TestCase):
             (sessions / "s.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
             provider = collect_codex(enabled=True, codex_home=Path(tmpdir), now=now)
 
-        self.assertEqual(provider.source_status, "fresh")
-        five = provider.windows["five_hour"]
-        self.assertEqual(five.used_percent, 0)  # reset -> unused budget
-        self.assertGreater(five.reset_at, now)  # next 5h boundary, in the future
+        self.assertEqual(provider.windows["five_hour"].used_percent, 47)
+        self.assertLess(provider.windows["five_hour"].reset_at, now)
         self.assertEqual(provider.windows["weekly"].used_percent, 17)
+        footer = format_footer(CostSnapshot(now, "Asia/Taipei", "fresh", {"cdx": provider}), use_tmux_style=False, now=now)
+        self.assertIn("cdx 5h:已重置待更新 wk:17%", footer)
 
-    def test_collect_codex_rejects_trusted_payload_missing_secondary_window(self) -> None:
+    def test_collect_codex_network_accepts_weekly_only_window(self) -> None:
+        # #408 規則 2：網路備援依視窗長度分類；只有週額度時 primary 即為 weekly。
         payload = {
             "rate_limit": {
-                "primary_window": {
-                    "used_percent": 23,
-                    "reset_at": 1777447260,
-                },
+                "primary_window": {"used_percent": 23, "window_minutes": 10080, "reset_at": 1777447260},
+                "secondary_window": None,
             }
         }
-
         provider = collect_codex(
             enabled=True,
             codex_home=Path("/nonexistent-codex"),  # isolate: no local rate-limit source
+            auth_path=Path("missing-auth.json"),
+            usage_url="https://chatgpt.com/api/codex/usage",
+            fetcher=lambda url, headers: payload,
+            token_reader=lambda path: ("access-token", "account-id"),
+            now=datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
+
+        self.assertEqual(provider.source_status, "fresh")
+        self.assertEqual(set(provider.windows), {"weekly"})
+        self.assertEqual(provider.windows["weekly"].used_percent, 23)
+        self.assertIsNotNone(provider.windows["weekly"].observed_at)
+
+    def test_collect_codex_network_without_any_window_is_unknown(self) -> None:
+        payload = {"rate_limit": {"primary_window": None, "secondary_window": None}}
+        provider = collect_codex(
+            enabled=True,
+            codex_home=Path("/nonexistent-codex"),
             auth_path=Path("missing-auth.json"),
             usage_url="https://chatgpt.com/api/codex/usage",
             fetcher=lambda url, headers: payload,
@@ -1805,129 +1847,99 @@ class Stage8ConfigProviderTests(unittest.TestCase):
         self.assertEqual(captured_headers[0]["Authorization"], "Bearer auth-file-token")
         self.assertEqual(captured_headers[0]["ChatGPT-Account-ID"], "auth-file-account")
 
-    def test_collect_codex_falls_back_to_estimated_local_tokens(self) -> None:
-        scratch_root = Path(__file__).resolve().parents[1] / ".test-tmp"
-        scratch_root.mkdir(exist_ok=True)
-        env_tmpdir = os.environ.get("TMPDIR")
-
-        def cleanup_scratch_root() -> None:
-            with contextlib.suppress(OSError):
-                scratch_root.rmdir()
-
-        if not env_tmpdir or Path(env_tmpdir).resolve() != scratch_root.resolve():
-            self.addCleanup(cleanup_scratch_root)
-
-        with tempfile.TemporaryDirectory(dir=scratch_root) as tmpdir:
-            sessions = Path(tmpdir) / ".codex" / "sessions"
-            sessions.mkdir(parents=True)
-            (sessions / "session.jsonl").write_text(
-                json.dumps(
-                    {
-                        "payload": {
-                            "type": "token_count",
-                            "total_token_usage": {"total_tokens": 50000},
-                        }
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
-            provider = collect_codex(
-                enabled=True,
-                auth_path=Path(tmpdir) / "missing-auth.json",
-                local_fallback=True,
-                codex_home=Path(tmpdir) / ".codex",
-            )
-
-        self.assertEqual(provider.source_status, "estimated")
-        self.assertEqual(provider.windows["five_hour"].used_percent, 5)
-        self.assertEqual(provider.note, "local Codex token estimate")
-
-    def test_collect_codex_falls_back_to_nested_event_msg_payload_tokens(self) -> None:
-        with self.scratch_tempdir() as tmpdir:
-            sessions = Path(tmpdir) / ".codex" / "sessions"
-            sessions.mkdir(parents=True)
-            (sessions / "session.jsonl").write_text(
-                json.dumps(
-                    {
-                        "event_msg": {
-                            "payload": {
-                                "type": "token_count",
-                                "total_token_usage": {"total_tokens": 20000},
-                            }
-                        }
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
-            provider = collect_codex(
-                enabled=True,
-                auth_path=Path(tmpdir) / "missing-auth.json",
-                local_fallback=True,
-                codex_home=Path(tmpdir) / ".codex",
-            )
-
-        self.assertEqual(provider.source_status, "estimated")
-        self.assertEqual(provider.windows["five_hour"].used_percent, 2)
-
-    def test_collect_codex_sums_per_session_file_max_token_counts(self) -> None:
-        with self.scratch_tempdir() as tmpdir:
-            sessions = Path(tmpdir) / ".codex" / "sessions"
-            sessions.mkdir(parents=True)
-            (sessions / "a.jsonl").write_text(
-                "\n".join(
-                    [
-                        json.dumps({"payload": {"type": "token_count", "total_tokens": 10000}}),
-                        json.dumps({"payload": {"type": "token_count", "total_tokens": 30000}}),
-                    ]
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            (sessions / "b.jsonl").write_text(
-                json.dumps({"payload": {"type": "token_count", "total_tokens": 20000}}) + "\n",
-                encoding="utf-8",
-            )
-
-            provider = collect_codex(
-                enabled=True,
-                auth_path=Path(tmpdir) / "missing-auth.json",
-                local_fallback=True,
-                codex_home=Path(tmpdir) / ".codex",
-            )
-
-        self.assertEqual(provider.source_status, "estimated")
-        self.assertEqual(provider.windows["five_hour"].used_percent, 5)
-
-    def test_codex_local_token_total_ignores_stale_and_oversize_sessions(self) -> None:
+    def test_collect_codex_does_not_estimate_from_local_tokens(self) -> None:
+        # #408 規則 6：移除 tokens // 10000 的估算；只有 token 計數、沒有 rate_limits 時不產生百分比。
         now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
-        epoch = int(now.timestamp())
+        record = {
+            "timestamp": "2026-04-29T06:59:00Z",
+            "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 250000}}},
+        }
         with self.scratch_tempdir() as tmpdir:
             sessions = Path(tmpdir) / "sessions"
             sessions.mkdir(parents=True)
-            current = sessions / "current.jsonl"
-            current.write_text(
-                json.dumps({"payload": {"type": "token_count", "total_tokens": 12000}}) + "\n",
-                encoding="utf-8",
+            (sessions / "s.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            provider = collect_codex(
+                enabled=True,
+                codex_home=Path(tmpdir),
+                auth_path=Path("missing-auth.json"),
+                usage_url="https://chatgpt.com/api/codex/usage",
+                local_fallback=True,
+                now=now,
             )
-            stale = sessions / "stale.jsonl"
-            stale.write_text(
-                json.dumps({"payload": {"type": "token_count", "total_tokens": 99000}}) + "\n",
-                encoding="utf-8",
+
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
+
+    def test_collect_codex_nested_local_tokens_are_not_estimated(self) -> None:
+        # #408 規則 6：巢狀 event_msg 的 token 計數同樣不再換算百分比。
+        now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        record = {
+            "timestamp": "2026-04-29T06:59:00Z",
+            "type": "event_msg",
+            "event_msg": {"payload": {"type": "token_count", "total_tokens": 400000}},
+        }
+        with self.scratch_tempdir() as tmpdir:
+            sessions = Path(tmpdir) / "sessions"
+            sessions.mkdir(parents=True)
+            (sessions / "s.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            provider = collect_codex(
+                enabled=True,
+                codex_home=Path(tmpdir),
+                auth_path=Path("missing-auth.json"),
+                usage_url="https://chatgpt.com/api/codex/usage",
+                local_fallback=True,
+                now=now,
             )
-            oversize = sessions / "oversize.jsonl"
-            oversize.write_text("X" * 512, encoding="utf-8")
-            os.utime(current, (epoch, epoch))
-            os.utime(stale, (epoch - (12 * 60 * 60), epoch - (12 * 60 * 60)))
-            os.utime(oversize, (epoch, epoch))
 
-            with patch("paulshaclaw.cost.providers._CODEX_LOCAL_EVENT_FILE_MAX_BYTES", 64, create=True):
-                total = _codex_local_token_total(Path(tmpdir), now=now)
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
 
-        self.assertEqual(total, 12000)
+    def test_collect_codex_token_counts_are_never_summed_into_percentages(self) -> None:
+        # #408 規則 6：多個 session 的 token 計數不加總、也不換算為百分比。
+        now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        with self.scratch_tempdir() as tmpdir:
+            sessions = Path(tmpdir) / "sessions"
+            sessions.mkdir(parents=True)
+            for index, total in enumerate((150000, 250000)):
+                record = {
+                    "timestamp": f"2026-04-29T06:5{index}:00Z",
+                    "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}}},
+                }
+                (sessions / f"rollout-{index}.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            provider = collect_codex(
+                enabled=True,
+                codex_home=Path(tmpdir),
+                auth_path=Path("missing-auth.json"),
+                usage_url="https://chatgpt.com/api/codex/usage",
+                local_fallback=True,
+                now=now,
+            )
+
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
+
+    def test_codex_local_rate_limits_only_consider_recent_sessions(self) -> None:
+        # 只看最近幾個 session 檔（依路徑時間序）；更舊的檔案即使時間戳較新也不採用。
+        now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        epoch = int(now.timestamp())
+
+        def record(stamp: str, used: float) -> str:
+            return json.dumps({
+                "timestamp": stamp,
+                "payload": {"type": "token_count", "rate_limits": {
+                    "primary": {"used_percent": used, "resets_at": epoch + 3600},
+                }},
+            }) + "\n"
+
+        with self.scratch_tempdir() as tmpdir:
+            sessions = Path(tmpdir) / "sessions" / "2026" / "04"
+            sessions.mkdir(parents=True)
+            (sessions / "rollout-2026-04-01.jsonl").write_text(record("2026-04-29T06:59:00Z", 99.0), encoding="utf-8")
+            for day in range(2, 7):
+                (sessions / f"rollout-2026-04-0{day}.jsonl").write_text(record("2026-04-29T06:00:00Z", 7.0), encoding="utf-8")
+            windows = _codex_local_rate_limits(Path(tmpdir), now)
+
+        self.assertEqual(windows["five_hour"].used_percent, 7)
 
     def test_collect_codex_rejects_non_exact_usage_urls_before_reading_or_sending_token(self) -> None:
         unsafe_urls = [
@@ -2183,228 +2195,95 @@ class Stage8ConfigProviderTests(unittest.TestCase):
         self.assertEqual(provider.source_status, "unknown")
         self.assertEqual(provider.windows, {})
 
-    def test_claude_message_token_total_excludes_local_metadata(self) -> None:
-        usage = {"input_tokens": 1000, "output_tokens": 1000}
+    def test_claude_local_metadata_records_never_become_percentages(self) -> None:
+        # #408 規則 6：不論記錄種類，本機 transcript 都不產生百分比。
+        now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        records = [
+            {"message": {"model": "gemma4-local", "usage": {"input_tokens": 500000}}},
+            {"message": {"model": "claude-sonnet-4-5", "usage": {"input_tokens": 500000}}, "provider": "vllm"},
+        ]
+        with self.scratch_tempdir() as tmpdir:
+            projects = Path(tmpdir) / "projects" / "p"
+            projects.mkdir(parents=True)
+            (projects / "s.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+            provider = collect_claude(
+                statusline_sidecar=Path(tmpdir) / "missing.json",
+                claude_home=Path(tmpdir),
+                local_fallback=True,
+                now=now,
+            )
 
-        self.assertEqual(
-            _claude_message_token_total(
-                {
-                    "model": "claude-sonnet-4.5",
-                    "provider": "local",
-                    "usage": usage,
-                }
-            ),
-            0,
-        )
-        self.assertEqual(
-            _claude_message_token_total(
-                {
-                    "model": "claude-sonnet-4.5",
-                    "source": "local",
-                    "usage": usage,
-                }
-            ),
-            0,
-        )
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
 
     def test_collect_claude_estimated_fallback_excludes_gemma4(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sessions = Path(tmpdir) / ".claude" / "projects" / "p1"
-            sessions.mkdir(parents=True)
-            (sessions / "session.jsonl").write_text(
-                "\n".join(
-                    [
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "usage": {"input_tokens": 50, "output_tokens": 50},
-                                }
-                            }
-                        ),
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "gemma4-26b-a4b-nvfp4",
-                                    "usage": {"input_tokens": 1000, "output_tokens": 1000},
-                                }
-                            }
-                        ),
-                    ]
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
+        # #408 規則 6：Claude 本機估算已移除；gemma4 記錄
+        now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        with self.scratch_tempdir() as tmpdir:
+            projects = Path(tmpdir) / "projects" / "p"
+            projects.mkdir(parents=True)
+            (projects / "s.jsonl").write_text(json.dumps({"message": {"model": "gemma4-local", "usage": {"input_tokens": 700000}}}) + "\n", encoding="utf-8")
             provider = collect_claude(
                 statusline_sidecar=Path(tmpdir) / "missing.json",
+                claude_home=Path(tmpdir),
                 local_fallback=True,
-                claude_home=Path(tmpdir) / ".claude",
+                now=now,
             )
 
-        self.assertEqual(provider.source_status, "estimated")
-        self.assertEqual(provider.windows["five_hour"].used_percent, 1)
-        self.assertEqual(provider.note, "local Claude Code token estimate")
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
 
     def test_collect_claude_estimated_fallback_excludes_vllm_openai_compatible_and_local_records(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sessions = Path(tmpdir) / ".claude" / "projects" / "p1"
-            sessions.mkdir(parents=True)
-            (sessions / "session.jsonl").write_text(
-                "\n".join(
-                    [
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "usage": {"input_tokens": 15000, "output_tokens": 5000},
-                                }
-                            }
-                        ),
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "provider": "vllm",
-                                    "base_url": "http://localhost:8000/v1",
-                                    "usage": {"input_tokens": 900000, "output_tokens": 900000},
-                                }
-                            }
-                        ),
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "source": "openai-compatible",
-                                    "api_base": "http://localhost:8001/v1",
-                                    "usage": {"input_tokens": 800000, "output_tokens": 800000},
-                                }
-                            }
-                        ),
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "provider": "local",
-                                    "usage": {"input_tokens": 700000, "output_tokens": 300000},
-                                }
-                            }
-                        ),
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "source": "local",
-                                    "usage": {"input_tokens": 600000, "output_tokens": 400000},
-                                }
-                            }
-                        ),
-                    ]
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
+        # #408 規則 6：Claude 本機估算已移除；vllm / openai-compatible
+        now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        with self.scratch_tempdir() as tmpdir:
+            projects = Path(tmpdir) / "projects" / "p"
+            projects.mkdir(parents=True)
+            (projects / "s.jsonl").write_text(json.dumps({"message": {"model": "claude-sonnet-4-5", "usage": {"input_tokens": 700000}}, "source": "vllm"}) + "\n", encoding="utf-8")
             provider = collect_claude(
                 statusline_sidecar=Path(tmpdir) / "missing.json",
+                claude_home=Path(tmpdir),
                 local_fallback=True,
-                claude_home=Path(tmpdir) / ".claude",
+                now=now,
             )
 
-        self.assertEqual(provider.source_status, "estimated")
-        self.assertEqual(provider.windows["five_hour"].used_percent, 2)
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
 
     def test_collect_claude_estimated_fallback_excludes_localhost_provider_and_source_records(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sessions = Path(tmpdir) / ".claude" / "projects" / "p1"
-            sessions.mkdir(parents=True)
-            (sessions / "session.jsonl").write_text(
-                "\n".join(
-                    [
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "usage": {"input_tokens": 15000, "output_tokens": 5000},
-                                }
-                            }
-                        ),
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "provider": "localhost",
-                                    "usage": {"input_tokens": 900000, "output_tokens": 900000},
-                                }
-                            }
-                        ),
-                        json.dumps(
-                            {
-                                "message": {
-                                    "model": "claude-sonnet-4.5",
-                                    "source": "127.0.0.1",
-                                    "usage": {"input_tokens": 800000, "output_tokens": 800000},
-                                }
-                            }
-                        ),
-                    ]
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
+        # #408 規則 6：Claude 本機估算已移除；localhost provider
+        now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        with self.scratch_tempdir() as tmpdir:
+            projects = Path(tmpdir) / "projects" / "p"
+            projects.mkdir(parents=True)
+            (projects / "s.jsonl").write_text(json.dumps({"message": {"model": "claude-sonnet-4-5", "usage": {"input_tokens": 700000}}, "base_url": "http://localhost:8000"}) + "\n", encoding="utf-8")
             provider = collect_claude(
                 statusline_sidecar=Path(tmpdir) / "missing.json",
+                claude_home=Path(tmpdir),
                 local_fallback=True,
-                claude_home=Path(tmpdir) / ".claude",
+                now=now,
             )
 
-        self.assertEqual(provider.source_status, "estimated")
-        self.assertEqual(provider.windows["five_hour"].used_percent, 2)
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
 
-    def test_claude_local_token_total_ignores_stale_and_oversize_sessions(self) -> None:
+    def test_claude_local_transcripts_never_become_percentages(self) -> None:
+        # #408 規則 6：Claude 本機 transcript 的 token 不再換算百分比。
         now = datetime(2026, 4, 29, 15, 0, tzinfo=ZoneInfo("Asia/Taipei"))
-        epoch = int(now.timestamp())
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sessions = Path(tmpdir) / ".claude" / "projects" / "p1"
-            sessions.mkdir(parents=True)
-            current = sessions / "current.jsonl"
-            current.write_text(
-                json.dumps(
-                    {
-                        "message": {
-                            "model": "claude-sonnet-4.5",
-                            "usage": {"input_tokens": 5000, "output_tokens": 1000},
-                        }
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
+        record = {"message": {"model": "claude-sonnet-4-5", "usage": {"input_tokens": 900000, "output_tokens": 100000}}}
+        with self.scratch_tempdir() as tmpdir:
+            projects = Path(tmpdir) / "projects" / "p"
+            projects.mkdir(parents=True)
+            (projects / "s.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            provider = collect_claude(
+                statusline_sidecar=Path(tmpdir) / "missing.json",
+                claude_home=Path(tmpdir),
+                local_fallback=True,
+                now=now,
             )
-            stale = sessions / "stale.jsonl"
-            stale.write_text(
-                json.dumps(
-                    {
-                        "message": {
-                            "model": "claude-sonnet-4.5",
-                            "usage": {"input_tokens": 99000, "output_tokens": 1000},
-                        }
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            oversize = sessions / "oversize.jsonl"
-            oversize.write_text("X" * 128, encoding="utf-8")
-            os.utime(current, (epoch, epoch))
-            os.utime(stale, (epoch - (12 * 60 * 60), epoch - (12 * 60 * 60)))
-            os.utime(oversize, (epoch, epoch))
 
-            with patch("paulshaclaw.cost.providers._CLAUDE_LOCAL_EVENT_FILE_MAX_BYTES", 256, create=True):
-                total = _claude_local_token_total(Path(tmpdir) / ".claude", now=now)
-
-        self.assertEqual(total, 6000)
-
+        self.assertEqual(provider.source_status, "unknown")
+        self.assertEqual(provider.windows, {})
 
 class Stage8CacheTests(unittest.TestCase):
     def test_invalid_timezone_falls_back_to_taipei(self) -> None:
@@ -3154,9 +3033,11 @@ class CockpitFooterRenderTests(unittest.TestCase):
                     source_status="ok",
                     windows={
                         "five_hour": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=21, reset_at=None, display_reset="22:20"
                         ),
                         "weekly": UsageWindow(
+                            observed_at=_OBS,
                             used_percent=57, reset_at=None, display_reset="6d"
                         ),
                     },
@@ -3185,7 +3066,7 @@ class CockpitFooterRenderTests(unittest.TestCase):
     def test_format_cockpit_footer_is_ansi_fg_only(self) -> None:
         from paulshaclaw.cost.formatter import format_cockpit_footer
 
-        line = format_cockpit_footer(self._cc_snapshot())
+        line = format_cockpit_footer(self._cc_snapshot(), now=_OBS_NOW)
         self.assertNotIn("#[", line)   # 無 tmux 色碼
         self.assertNotIn("bg=", line)  # 無背景色
         self.assertIn("\033[", line)   # 有 ANSI fg
@@ -3207,8 +3088,8 @@ class CockpitFooterCptTests(unittest.TestCase):
                 "cc": ProviderSnapshot(
                     source_status="ok",
                     windows={
-                        "five_hour": UsageWindow(used_percent=2, reset_at=None, display_reset="03:20"),
-                        "weekly": UsageWindow(used_percent=57, reset_at=None, display_reset="6d"),
+                        "five_hour": UsageWindow(observed_at=_OBS, used_percent=2, reset_at=None, display_reset="03:20"),
+                        "weekly": UsageWindow(observed_at=_OBS, used_percent=57, reset_at=None, display_reset="6d"),
                     },
                 ),
                 "cpt": ProviderSnapshot(
@@ -3232,7 +3113,7 @@ class CockpitFooterCptTests(unittest.TestCase):
     def test_cpt_keeps_primary_when_secondary_is_unavailable(self) -> None:
         from paulshaclaw.cost.formatter import format_cockpit_footer
 
-        line = format_cockpit_footer(self._cpt_snapshot())
+        line = format_cockpit_footer(self._cpt_snapshot(), now=_OBS_NOW)
         self.assertIn("cpt: ", line)
         self.assertNotIn("arc", line)
         self.assertIn("92%", line)
@@ -3242,7 +3123,7 @@ class CockpitFooterCptTests(unittest.TestCase):
     def test_cc_reset_times_are_kept(self) -> None:
         from paulshaclaw.cost.formatter import format_cockpit_footer
 
-        line = format_cockpit_footer(self._cpt_snapshot())
+        line = format_cockpit_footer(self._cpt_snapshot(), now=_OBS_NOW)
         self.assertIn("(03:20)", line)  # 5h reset 時間保留
         self.assertIn("(6d)", line)     # weekly reset 時間保留
 
@@ -3261,15 +3142,15 @@ class CockpitFooterSplitTests(unittest.TestCase):
                 "cdx": ProviderSnapshot(
                     source_status="estimated",
                     windows={
-                        "five_hour": UsageWindow(used_percent=80, reset_at=None, display_reset="6d"),
-                        "weekly": UsageWindow(used_percent=None, reset_at=None, display_reset=None),
+                        "five_hour": UsageWindow(observed_at=_OBS, used_percent=80, reset_at=None, display_reset="6d"),
+                        "weekly": UsageWindow(observed_at=_OBS, used_percent=None, reset_at=None, display_reset=None),
                     },
                 ),
                 "cc": ProviderSnapshot(
                     source_status="ok",
                     windows={
-                        "five_hour": UsageWindow(used_percent=3, reset_at=None, display_reset="03:20"),
-                        "weekly": UsageWindow(used_percent=57, reset_at=None, display_reset="6d"),
+                        "five_hour": UsageWindow(observed_at=_OBS, used_percent=3, reset_at=None, display_reset="03:20"),
+                        "weekly": UsageWindow(observed_at=_OBS, used_percent=57, reset_at=None, display_reset="6d"),
                     },
                 ),
                 "cpt": ProviderSnapshot(
@@ -3288,7 +3169,7 @@ class CockpitFooterSplitTests(unittest.TestCase):
     def test_cdx_segment_only(self) -> None:
         from paulshaclaw.cost.formatter import format_cockpit_cdx
 
-        seg = format_cockpit_cdx(self._snapshot())
+        seg = format_cockpit_cdx(self._snapshot(), now=_OBS_NOW)
         self.assertIn("cdx", seg)
         self.assertIn("80%", seg)
         self.assertNotIn("cc ", seg)
@@ -3297,7 +3178,7 @@ class CockpitFooterSplitTests(unittest.TestCase):
     def test_rest_segment_is_cc_and_cpt_no_cdx(self) -> None:
         from paulshaclaw.cost.formatter import format_cockpit_rest
 
-        rest = format_cockpit_rest(self._snapshot())
+        rest = format_cockpit_rest(self._snapshot(), now=_OBS_NOW)
         self.assertIn("cc ", rest)
         self.assertIn("57%", rest)
         self.assertIn("cpt: ", rest)

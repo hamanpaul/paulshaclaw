@@ -20,6 +20,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ from paulshaclaw.cost.config import default_claude_statusline_sidecar
 _FOOTER_WINDOWS = ("five_hour", "seven_day")
 
 
-def extract_rate_limits(payload: Any) -> dict[str, dict[str, Any]] | None:
+def extract_rate_limits(payload: Any, *, observed_at: str | None = None) -> dict[str, dict[str, Any]] | None:
     """Pull the footer's two rate-limit windows out of a statusLine payload.
 
     Keeps only ``five_hour`` / ``seven_day`` and only when at least one carries a
@@ -56,6 +57,9 @@ def extract_rate_limits(payload: Any) -> dict[str, dict[str, Any]] | None:
             # Kept verbatim (statusLine uses ISO8601); the footer parser accepts
             # both ISO8601 and epoch, so no conversion is needed here.
             entry["resets_at"] = reset
+        # 觀測時間（#408）：每次 statusLine 刷新即是一次觀測，顯示端據此判斷新舊。
+        if observed_at is not None:
+            entry["observed_at"] = observed_at
         windows[key] = entry
 
     return windows or None
@@ -77,7 +81,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 
 
 def update_sidecar_from_statusline(
-    raw_stdin: str, *, sidecar: Path | None = None
+    raw_stdin: str, *, sidecar: Path | None = None, now: datetime | None = None
 ) -> bool:
     """Parse a statusLine payload and land its rate limits into the sidecar.
 
@@ -87,7 +91,8 @@ def update_sidecar_from_statusline(
         payload = json.loads(raw_stdin)
     except (json.JSONDecodeError, TypeError, ValueError):
         return False
-    rate_limits = extract_rate_limits(payload)
+    observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    rate_limits = extract_rate_limits(payload, observed_at=observed)
     if rate_limits is None:
         return False
     target = Path(sidecar) if sidecar is not None else default_claude_statusline_sidecar()

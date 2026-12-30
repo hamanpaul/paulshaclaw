@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from paulshaclaw.cost.models import CostSnapshot, ProviderSnapshot, UsageWindow
+
+
+_NOW = datetime.now(timezone.utc)  # 剛觀測（#408）
 
 
 def _cc_snapshot() -> CostSnapshot:
@@ -17,8 +20,8 @@ def _cc_snapshot() -> CostSnapshot:
             "cc": ProviderSnapshot(
                 source_status="ok",
                 windows={
-                    "five_hour": UsageWindow(used_percent=21, reset_at=None, display_reset="22:20"),
-                    "weekly": UsageWindow(used_percent=57, reset_at=None, display_reset="6d"),
+                    "five_hour": UsageWindow(used_percent=21, reset_at=None, display_reset="22:20", observed_at=_NOW),
+                    "weekly": UsageWindow(used_percent=57, reset_at=None, display_reset="6d", observed_at=_NOW),
                 },
             )
         },

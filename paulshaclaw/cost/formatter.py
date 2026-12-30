@@ -1,8 +1,16 @@
 from __future__ import annotations
 
 import dataclasses
+from datetime import datetime, timezone
 
-from paulshaclaw.cost.models import CopilotAccountUsage, CostSnapshot, ProviderSnapshot, UsageWindow
+from paulshaclaw.cost.models import (
+    OBSERVATION_EXPIRE_SECONDS,
+    OBSERVATION_STALE_SECONDS,
+    CopilotAccountUsage,
+    CostSnapshot,
+    ProviderSnapshot,
+    UsageWindow,
+)
 
 # Usage colours (all readable on tmux's default bg=green status bar):
 # <70% blue, 70–85% orange, >85% red. (A green "low" foreground would be
@@ -56,33 +64,63 @@ def _provider_window_level(provider: ProviderSnapshot, value: int | None) -> str
     return classify_usage(value)
 
 
+def _age_label(age_seconds: float) -> str:
+    """距上次觀測多久，例如 `47m前`、`2h前`。"""
+    if age_seconds < 60 * 60:
+        return f"{max(1, int(age_seconds // 60))}m前"
+    return f"{int(age_seconds // 3600)}h前"
+
+
 def _format_window(
     window: UsageWindow | None,
     use_tmux_style: bool,
     *,
     provider: ProviderSnapshot,
+    now: datetime,
 ) -> str:
+    """一個視窗的 **已用** 百分比（#408 統一規則，依 observed_at 判斷新舊）：
+
+    - 沒有數值或沒有觀測時間，或觀測已超過 6 小時 → `--`；
+    - 重置時間已過（讀數所屬視窗已結束）→ `已重置待更新`（不推定 0%）；
+    - 觀測超過 30 分鐘 → 舊值樣式，並附上多久以前；否則正常顯示。
+    """
     stale = provider.source_status == "stale"
-    if window is None or window.used_percent is None or not window.display_reset:
+    if window is None or window.used_percent is None:
         return _wrap("--", "neutral", use_tmux_style, stale=stale)
+    if window.observed_at is None:
+        return _wrap("--", "neutral", use_tmux_style, stale=stale)
+    age_seconds = (now - window.observed_at).total_seconds()
+    if age_seconds > OBSERVATION_EXPIRE_SECONDS:
+        return _wrap("--", "neutral", use_tmux_style, stale=stale)
+    if window.reset_at is not None and window.reset_at <= now:
+        # 讀數所屬的視窗已結束；沒有更新的觀測接手，不能再顯示那個百分比。
+        return _wrap("已重置待更新", "neutral", use_tmux_style, stale=True)
+    is_old = age_seconds > OBSERVATION_STALE_SECONDS
     # Colour only the percentage (the usage signal); keep the reset time dim so
     # it reads as context rather than a usage level.
     percent = _wrap(
         f"{window.used_percent}%",
         _provider_window_level(provider, window.used_percent),
         use_tmux_style,
-        stale=stale,
+        stale=stale or is_old,
     )
-    reset = _wrap(f"({window.display_reset})", "neutral", use_tmux_style, stale=stale)
-    return f"{percent}{reset}"
+    reset = (
+        _wrap(f"({window.display_reset})", "neutral", use_tmux_style, stale=stale or is_old)
+        if window.display_reset
+        else ""
+    )
+    age = _wrap(f" {_age_label(age_seconds)}", "neutral", use_tmux_style, stale=True) if is_old else ""
+    return f"{percent}{reset}{age}"
 
 
-def _format_window_provider(name: str, provider: ProviderSnapshot, use_tmux_style: bool) -> str:
+def _format_window_provider(
+    name: str, provider: ProviderSnapshot, use_tmux_style: bool, *, now: datetime
+) -> str:
     windows = provider.windows
     return (
         f"{_provider_label(name, provider)} "
-        f"5h:{_format_window(windows.get('five_hour'), use_tmux_style, provider=provider)} "
-        f"wk:{_format_window(windows.get('weekly'), use_tmux_style, provider=provider)}"
+        f"5h:{_format_window(windows.get('five_hour'), use_tmux_style, provider=provider, now=now)} "
+        f"wk:{_format_window(windows.get('weekly'), use_tmux_style, provider=provider, now=now)}"
     )
 
 
@@ -180,12 +218,15 @@ def _format_agy_provider(provider: ProviderSnapshot, use_tmux_style: bool, *, na
     return f"{name} {value}"
 
 
-def format_footer(snapshot: CostSnapshot, *, use_tmux_style: bool = True) -> str:
+def format_footer(
+    snapshot: CostSnapshot, *, use_tmux_style: bool = True, now: datetime | None = None
+) -> str:
+    resolved_now = _resolve_now(now)
     segments: list[str] = []
     for name in ("cdx", "cc"):
         provider = snapshot.providers.get(name)
         if provider is not None:
-            segments.append(_format_window_provider(name, provider, use_tmux_style))
+            segments.append(_format_window_provider(name, provider, use_tmux_style, now=resolved_now))
 
     provider = snapshot.providers.get("cpt")
     if provider is not None and provider.accounts:
@@ -195,7 +236,7 @@ def format_footer(snapshot: CostSnapshot, *, use_tmux_style: bool = True) -> str
     if agy is not None:
         agy_name = _agy_name(agy)
         if agy.windows:
-            segments.append(_format_window_provider(agy_name, agy, use_tmux_style))
+            segments.append(_format_window_provider(agy_name, agy, use_tmux_style, now=resolved_now))
         else:
             segments.append(_format_agy_provider(agy, use_tmux_style, name=agy_name))
 
@@ -271,24 +312,29 @@ def _join_cockpit_segments(segments: list[str]) -> str:
     return tmux_to_ansi_fg(joined)
 
 
-def format_cockpit_cdx(snapshot: CostSnapshot) -> str:
+def _resolve_now(now: datetime | None) -> datetime:
+    return now if now is not None else datetime.now(timezone.utc)
+
+
+def format_cockpit_cdx(snapshot: CostSnapshot, *, now: datetime | None = None) -> str:
     """cockpit cost 列的 cdx 段（含 reset 時間），ANSI 前景色。無 cdx 回空字串。
 
     供 banner 把 cdx 併到 Net 那一行。"""
     provider = snapshot.providers.get("cdx")
     if provider is None:
         return ""
-    return _join_cockpit_segments([_format_window_provider("cdx", provider, True)])
+    return _join_cockpit_segments([_format_window_provider("cdx", provider, True, now=_resolve_now(now))])
 
 
-def format_cockpit_rest(snapshot: CostSnapshot) -> str:
+def format_cockpit_rest(snapshot: CostSnapshot, *, now: datetime | None = None) -> str:
     """cockpit cost 列的 cc + cpt 段（cdx 除外），ANSI 前景色。無資料回空字串。
 
     供 banner 放在 Net（含 cdx）的下一行。"""
+    resolved_now = _resolve_now(now)
     segments: list[str] = []
     cc = snapshot.providers.get("cc")
     if cc is not None:
-        segments.append(_format_window_provider("cc", cc, True))
+        segments.append(_format_window_provider("cc", cc, True, now=resolved_now))
     cpt = snapshot.providers.get("cpt")
     if cpt is not None:
         segments.append(_format_cockpit_cpt(cpt))
@@ -296,19 +342,20 @@ def format_cockpit_rest(snapshot: CostSnapshot) -> str:
     if agy is not None:
         agy_name = _agy_name(agy)
         if agy.windows:
-            segments.append(_format_window_provider(agy_name, agy, True))
+            segments.append(_format_window_provider(agy_name, agy, True, now=resolved_now))
         else:
             segments.append(_format_agy_provider(agy, True, name=agy_name))
     return _join_cockpit_segments(segments)
 
 
-def format_cockpit_footer(snapshot: CostSnapshot) -> str:
+def format_cockpit_footer(snapshot: CostSnapshot, *, now: datetime | None = None) -> str:
     """整條 cockpit cost 列（cdx | cc | cpt），ANSI 前景色、無背景色。
 
     cdx/cc windows 含 reset 時間；cpt 多帳號以告警優先選擇摘要。
     """
-    cdx = format_cockpit_cdx(snapshot)
-    rest = format_cockpit_rest(snapshot)
+    resolved_now = _resolve_now(now)
+    cdx = format_cockpit_cdx(snapshot, now=resolved_now)
+    rest = format_cockpit_rest(snapshot, now=resolved_now)
     separator = tmux_to_ansi_fg(_wrap("|", "separator", True))
     parts = [part for part in (cdx, rest) if part]
     return f" {separator} ".join(parts)

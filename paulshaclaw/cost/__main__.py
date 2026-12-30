@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .cache import SnapshotCache, build_snapshot
 from .config import load_cost_config
+from .models import CostSnapshot
 from .providers import carry_forward_degraded, collect_all
 
 
@@ -36,6 +37,14 @@ def build_current_snapshot(config_path: Path | None = None):
     return snapshot
 
 
+def _claude_setup_hint(snapshot: CostSnapshot) -> str | None:
+    """Claude sidecar 不存在且沒有任何 cc 視窗時，回傳原因與設定方式（#408）。"""
+    cc = snapshot.providers.get("cc")
+    if cc is None or cc.windows or not cc.note:
+        return None
+    return cc.note if "sidecar 不存在" in cc.note else None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if not args.once:
@@ -49,6 +58,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"錯誤: {error}", file=sys.stderr)
         return 1
 
+    hint = _claude_setup_hint(snapshot)
+    if hint is not None:
+        print(f"cost: {hint}", file=sys.stderr)
     print(json.dumps(snapshot.to_jsonable(), ensure_ascii=False))
     return 0
 

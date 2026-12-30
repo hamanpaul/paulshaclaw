@@ -4,19 +4,35 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+# 每個視窗的觀測時間（observed_at）決定顯示狀態：
+# - 距今超過 OBSERVATION_STALE_SECONDS 標為舊值，顯示「多久以前」；
+# - 超過 OBSERVATION_EXPIRE_SECONDS 顯示 `--`（carry_forward 也不超過此期限）。
+OBSERVATION_STALE_SECONDS = 30 * 60
+OBSERVATION_EXPIRE_SECONDS = 6 * 60 * 60
+
 
 @dataclass(frozen=True)
 class UsageWindow:
+    """一個配額視窗的 **已用** 百分比、重置時間與觀測時間。
+
+    ``used_percent`` 一律是已用量（0–100）；剩餘量在進入這裡之前換算掉。
+    ``observed_at`` 是這筆數值被觀測到的時間（UTC）；沒有觀測時間的視窗
+    （舊版快照）無法判斷新舊，顯示端一律視為過期。"""
+
     used_percent: int | None
     reset_at: datetime | None
     display_reset: str | None
+    observed_at: datetime | None = None
 
     def to_jsonable(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "used_percent": self.used_percent,
             "reset_at": self.reset_at.isoformat() if self.reset_at else None,
             "display_reset": self.display_reset,
         }
+        if self.observed_at is not None:
+            payload["observed_at"] = self.observed_at.isoformat()
+        return payload
 
 
 @dataclass(frozen=True)

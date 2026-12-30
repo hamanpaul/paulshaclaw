@@ -10,8 +10,9 @@ from thala_fake_monitor import StaticJobsPoller
 
 def snapshot():
     def windows(five, weekly):
-        return {'five_hour': UsageWindow(five, None, '17:30'),
-                'weekly': UsageWindow(weekly, None, '4d')}
+        observed = datetime.now(timezone.utc)  # 視窗為剛觀測（#408：無觀測時間即顯示 --）
+        return {'five_hour': UsageWindow(five, None, '17:30', observed),
+                'weekly': UsageWindow(weekly, None, '4d', observed)}
     return CostSnapshot(datetime.now(timezone.utc), 'UTC', 'fresh', {
         'cdx': ProviderSnapshot('fresh', windows=windows(11, 22)),
         'cc': ProviderSnapshot('fresh', windows=windows(33, 44)),

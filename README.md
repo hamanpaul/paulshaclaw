@@ -401,6 +401,16 @@ python -c "import paulshaclaw; print('ok')"  # 確認可 import
 - `group`（預設 `gemini`，可設 `3p`）依 bucket id 前綴（`gemini-*` / `3p-*`）選取 five_hour／weekly 兩個視窗；`cli_path` 未指定時在 PATH 上找 `agy`。
 - footer／cockpit 呈現：有視窗資料時 agy 比照 `cdx`／`cc` 顯示 `agy 5h:N%(reset) wk:N%(reset)`；沒有時維持原本 `agy N%` / `agy ?` 呈現。宣告 `accounts[]` 後，segment 名稱從 `agy` 換成 `agy/<active 帳號 label>`（例如 `agy/work 5h:..(..) wk:..`、`agy/work ?`）；沒有 `accounts[]` 時逐字元不變，仍是 `agy`。這只是顯示別名——`/usage` 本身不含帳號識別，實際讀到的用量仍只反映目前登入 agy 的那個帳號，並非真的分帳號查詢。頂層 `label` 與 `accounts[]` 的優先序：宣告 `accounts[]` 後 footer 顯示名一律取第一個 enabled 帳號的 label，頂層 `label` 只在無 `accounts[]` 時生效。
 
+##### 用量來源、已用百分比與新舊規則（#408）
+
+- 所有來源（`cdx`、`cc`、`agy`）的 footer／cockpit 數字一律是**已用**百分比。
+- 每個視窗都記錄觀測時間（`observed_at`）。超過 **30 分鐘** 的讀數標為舊值並附上「多久以前」（例如 `47m前`）；超過 **6 小時** 顯示 `--`。`carry_forward`（Thala 或某來源暫時拿不到資料時沿用上一輪）同樣不超過 6 小時。
+- 視窗的重置時間已過、而之後沒有新觀測時，顯示 `已重置待更新`，**不推定為 0%**。
+- `cdx`（本機）：讀取 `~/.codex/sessions` 最近幾個 session 檔的**尾端**（不受檔案大小影響，稀疏或數 GB 的檔案同樣只讀尾端一小段），在 `token_count` 紀錄中以**紀錄自身的時間戳**取最新一筆；檔案修改時間不代表觀測時間。只有週額度的讀數也成立（依 `window_minutes` 分類，不靠欄位位置）。只採方案本身的額度（`limit_id` 為 `codex` 或未提供），沒有額度視窗的紀錄略過。本機沒有讀數時才走網路備援，依 `limit_window_seconds` 以相同規則分類。
+- `cc`：Claude Code statusLine 寫入的 sidecar（每個視窗帶 `observed_at`；舊版 sidecar 以檔案時間為觀測時間）。sidecar 不存在時，`python -m paulshaclaw.cost --once` 會在 stderr 與 JSON 的 `cc.note` 說明原因與設定方式（把 `python -m paulshaclaw.cost.statusline_sidecar` 接到 Claude Code 的 statusLine）。
+- Thala 週額度：`runtime_status.subscription_quotas` 的 `weekly_remaining_pct` 換算為已用（`100 - weekly_remaining_pct`），以 `weekly_observed_unix` 與本機來源比較後採較新者。同一訂閱有多個模型時取最新的觀測，時間相同取已用較高者。`agy` 只在 `group: gemini` 時採用。只走既有唯讀 consumer socket，有 `timeout_seconds`（預設 1 秒）的總期限；Thala 不可用、逾時或欄位缺漏、為 null 時略過，不影響其他來源。設定見 `cost.providers.thala`。
+- **已移除**：以 `tokens // 10000` 把本機 token 數換算成百分比的估算。`local_fallback` 與 `max_age_seconds` 保留給舊設定檔，已不生效。
+
 #### 查詢目前安裝版本
 
 ```bash
