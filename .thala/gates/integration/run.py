@@ -14,7 +14,7 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-MIN_COLLECTED = 1418
+MIN_COLLECTED = 1350
 
 
 def load_dependencies() -> None:

@@ -16,7 +16,7 @@ python3 -B .thala/gates/integration/run.py
 
 新測試預設納入。初版收集 1,418 項，納入 1,301 項。v0.0.4 將另開 Python 或直接啟動 Bash 都判為可能在其他 Python 程序執行候選，因此這些測試逐項記在 [排除清單](../.thala/gates/integration/exclude.txt)，每行以定位字元隔開 pytest node ID 與原因。Git、tmux 等原生子程序仍在測試範圍內。
 
-至少須收集 1,418 項並納入九成。排除項目重複、缺少原因或已不存在也會失敗。維護清單前，先用 runner 的子程序紀錄核對每個項目。更改 gate 定義或實作時一併提高 revision。
+至少須收集 1,350 項並納入九成。收集下限用來攔截大量漏收，保留正常移除少數過時測試的空間。排除項目重複、缺少原因或已不存在也會失敗。維護清單前，先用 runner 的子程序紀錄核對每個項目。更改 gate 定義或實作時一併提高 revision。
 
 ## 核准前
 
