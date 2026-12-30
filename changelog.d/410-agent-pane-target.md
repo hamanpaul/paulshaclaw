@@ -10,3 +10,4 @@ issue: 410
 - 佇列每筆訊息記錄入列時的 pane PID。一般送出、Codex 投遞、閒置補送與 agent 的 Stop hook 在實際送字前比對目前 PID，不符（pane ID 被重用）或沒有紀錄（舊格式）的訊息一律不送。Stop hook 遇到這類訊息只停下、不移除；移除由 daemon 與 listener 共用同一個函式執行，listener 每輪告知一次移除筆數，告知不含訊息內容。
 - 一般訊息（attach、reply-to、自動偵測）送出前都確認目標仍是同一個 pane 且有 agent 在跑；送出時被擋下的訊息會撤回剛入列的那一筆，不留在佇列。attach 的 Codex 佇列清理同樣先確認 pane PID。agent 結束後 pane 改跑 vim、less 等非 shell 程式時也視為沒有 agent，不送字。reply-to 對應表記錄 pane PID 並遵守 TTL，舊格式仍可讀。
 - `/agent stop` 有 attach 時只停該 pane；沒有 attach 且多個 agent 時不動作。`/status` 的 agent 清單顯示名稱、目錄名稱、pane ID 與位置並標示 attach 對象。
+- `/agent stop` 送出 `exit` 後最多等 3 秒確認結束，agent 正在收尾時不再立刻回報仍在執行。

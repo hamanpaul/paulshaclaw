@@ -112,6 +112,8 @@ class PaulShiaBroDaemon:
     #: `/agent start` 送出啟動指令後的寬限秒數：期間 pane 仍是 idle shell 或 agent 尚未被辨認，
     #: attach 只標示「啟動中」、不送字、不標記 lost；期限後仍沒有 agent 才失效。
     ATTACH_START_GRACE_SECONDS = 60.0
+    #: `/agent stop` 送出 exit 後最多等多久確認已結束；agent 收尾常需要一兩秒。
+    STOP_CONFIRM_SECONDS = 3.0
 
     def __init__(
         self,
@@ -890,15 +892,11 @@ class PaulShiaBroDaemon:
                 payload["already_stopped"] = True
                 return payload
             self._send_to_pane(pane_id, "exit")
-            recheck_attempts = 2
-            for attempt in range(recheck_attempts):
-                if attempt:
-                    time.sleep(0.1)
-                if not any(p == pane_id for p, _, _ in self._detect_agent_panes()):
-                    self._agent_pane_id = None
-                    payload = self._agent_status_payload()
-                    payload.update({"stopped": True, "pane_id": pane_id, "pid": pid})
-                    return payload
+            if self._wait_stopped(pane_id, pane_pid):
+                self._agent_pane_id = None
+                payload = self._agent_status_payload()
+                payload.update({"stopped": True, "pane_id": pane_id, "pid": pid})
+                return payload
 
             self._agent_pane_id = pane_id
             return self._agent_status_payload(pane_id=pane_id, pid=pid)
@@ -921,6 +919,15 @@ class PaulShiaBroDaemon:
         except OSError:
             pass
         self._attached = attachment
+
+    def _wait_stopped(self, pane_id: str, pane_pid: int) -> bool:
+        """等到 pane 上不再有原本的 agent；期限內仍在執行就回傳 False。"""
+        deadline = time.monotonic() + self.STOP_CONFIRM_SECONDS
+        while self._verify_pane(pane_id, pane_pid) is None:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
 
     def _stop_attached_agent(self) -> dict[str, object]:
         """`/agent stop` 有 attach 時只處理 attach 的那個 pane。"""
@@ -945,14 +952,11 @@ class PaulShiaBroDaemon:
             return payload
 
         self._send_to_pane(attached.pane_id, "exit")
-        for attempt in range(2):
-            if attempt:
-                time.sleep(0.1)
-            if self._verify_pane(attached.pane_id, attached.pane_pid) is not None:
-                self._drop_attachment()
-                payload = self._agent_status_payload()
-                payload.update({"stopped": True, "pane_id": attached.pane_id})
-                return payload
+        if self._wait_stopped(attached.pane_id, attached.pane_pid):
+            self._drop_attachment()
+            payload = self._agent_status_payload()
+            payload.update({"stopped": True, "pane_id": attached.pane_id})
+            return payload
 
         return self._agent_status_payload(pane_id=attached.pane_id)
 

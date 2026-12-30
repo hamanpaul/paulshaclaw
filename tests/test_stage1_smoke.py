@@ -573,8 +573,10 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon._agent_pane_id = "%9"
 
         with (
-            mock.patch.object(daemon, "_detect_agent_panes", side_effect=[[("%9", 9001, 4242)], []]) as detect_mock,
-            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]),
+            # 送出前確認一次。送出後仍在收尾，第五次才結束，不能提早判定為仍在執行。
+            mock.patch.object(daemon, "_verify_pane", side_effect=[None] * 5 + ["目前沒有 agent 在跑（bash）"]) as verify_mock,
+            mock.patch("paulshaclaw.core.daemon.time.sleep"),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True, "pane_id": "%9", "sent": "exit"}) as send_mock,
         ):
             result = daemon.handle_command("/agent stop")
@@ -587,7 +589,7 @@ class Stage1SmokeTest(unittest.TestCase):
         self.assertEqual(result["pid"], 4242)
         self.assertIsNone(daemon._agent_pane_id)
         send_mock.assert_called_once_with("%9", "exit")
-        self.assertEqual(detect_mock.call_count, 2)
+        self.assertEqual(verify_mock.call_count, 6)
 
     def test_agent_stop_reports_running_when_exit_does_not_take_effect_immediately(self) -> None:
         config_path = self.make_config_path()
@@ -595,8 +597,9 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon._agent_pane_id = "%9"
 
         with (
-            mock.patch.object(daemon, "_detect_agent_panes", side_effect=[[("%9", 9001, 4242)]] * 3) as detect_mock,
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]),
             mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "STOP_CONFIRM_SECONDS", 0),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True, "pane_id": "%9", "sent": "exit"}) as send_mock,
         ):
             result = daemon.handle_command("/agent stop")
@@ -609,7 +612,6 @@ class Stage1SmokeTest(unittest.TestCase):
         self.assertEqual(result["pid"], 4242)
         self.assertEqual(daemon._agent_pane_id, "%9")
         send_mock.assert_called_once_with("%9", "exit")
-        self.assertEqual(detect_mock.call_count, 3)
 
     def test_agent_stop_returns_already_stopped_when_no_agent_exists(self) -> None:
         config_path = self.make_config_path()
