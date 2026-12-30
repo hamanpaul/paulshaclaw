@@ -198,7 +198,7 @@ def test_freshness_and_identity_fields_are_shown():
     )
     text = _text(build_claim_nodes(view, 140)[0])
     assert "推導 1m前" in text
-    assert "sample-repo" in text and "feature/1-x" in text
+    assert "#1 · sample-repo · feature/1-x" in text
 
 
 def test_closed_claims_sink_into_collapsed_group():
@@ -514,14 +514,32 @@ _ARROW = 2
 _GUIDE = 2
 
 
+def _is_detail(spec):
+    """job／原因／待回答／投影錯誤子列；其餘（群組、claim 列）都是主列。"""
+    return "/job/" in spec.key or "/reason/" in spec.key or spec.key.endswith(("/questions", "/projection-errors"))
+
+
 def _main_rows(specs, depth=1):
-    """(主列顯示寬度含箭頭／guide, 主列文字, spec, depth)；只走 claim 列與已結案群裡的 claim 列。"""
+    """(主列顯示寬度含箭頭／guide, 主列文字, spec, depth)：走所有群組與 claim 列，略過 job／原因子列。
+    群組列沒有推導時間，以 view 的 claim key 區分群組與 claim。"""
     for spec in specs:
+        if _is_detail(spec):
+            continue
         text = "".join(t for t, _ in spec.segments)
         width = _GUIDE * (depth - 1) + (_ARROW if spec.children else 0) + _display_width(text)
         yield width, text, spec, depth
-        if spec.key == "__closed__":
-            yield from _main_rows(spec.children, depth + 1)
+        yield from _main_rows(spec.children, depth + 1)
+
+
+def _node(specs, key):
+    """依 key 找節點（樹的任何層級）。"""
+    stack = list(specs)
+    while stack:
+        spec = stack.pop()
+        if spec.key == key:
+            return spec
+        stack.extend(spec.children)
+    raise KeyError(key)
 
 
 def _crowded_view(now=1_090):
@@ -572,18 +590,21 @@ def test_crowded_fixture_really_has_nine_marks():
 
 @pytest.mark.parametrize("width", [24, 40, 60, 88, 120, 200])
 def test_main_rows_never_exceed_width_and_keep_freshness(width):
-    specs = build_claim_nodes(_crowded_view(), width)
+    view = _crowded_view()
+    claim_keys = {claim.claim for claim in view.claims}
+    specs = build_claim_nodes(view, width)
     rows = list(_main_rows(specs))
-    assert len(rows) == 4  # 兩個 open claim、已結案群頭、群內一個 claim
+    # 兩個 repo 群、兩個 open claim、已結案群頭、群內一個 claim（已結案只有一個 repo，不畫 repo 層）。
+    assert len(rows) == 6
     for row_width, text, spec, depth in rows:
         assert row_width <= width, (width, depth, text)
-        if spec.key != "__closed__" and width >= 40:
+        if spec.key in claim_keys and width >= 40:
             assert "推導 1m前" in text, (width, text)
 
 
 def test_overflowing_marks_collapse_into_plus_n():
     specs = build_claim_nodes(_crowded_view(), 60)
-    text = "".join(t for t, _ in specs[0].segments)
+    text = "".join(t for t, _ in _node(specs, "claim-with-a-rather-long-identifier-0001").segments)
     assert "+" in text
     shown = text.count("[")
     hidden = int(text.split("+")[1].split()[0])
@@ -592,7 +613,7 @@ def test_overflowing_marks_collapse_into_plus_n():
 
 def test_branch_does_not_push_out_freshness_at_88():
     specs = build_claim_nodes(_crowded_view(), 88)
-    text = "".join(t for t, _ in specs[1].segments)
+    text = "".join(t for t, _ in _node(specs, "claim-b").segments)
     assert "claim-b" in text and "推導 1m前" in text
 
 
@@ -600,7 +621,8 @@ def test_wide_panel_has_no_ellipsis():
     specs = build_claim_nodes(_crowded_view(), 400)
     for _, text, _, _ in _main_rows(specs):
         assert "…" not in text and "+" not in text.split("推導")[0].replace("+N", ""), text
-    assert "feature/393-thala-jobs-claim-centric-panel" in "".join(t for t, _ in specs[0].segments)
+    head = _node(specs, "claim-with-a-rather-long-identifier-0001")
+    assert "feature/393-thala-jobs-claim-centric-panel" in "".join(t for t, _ in head.segments)
 
 
 @pytest.mark.parametrize("width", [40, 88, 200])
@@ -744,14 +766,12 @@ def test_view_ignores_claim_closed_event_until_status_has_closure():
 
 
 def _job_rows(specs, depth=1):
-    """(含 guide 縮排的顯示寬度, 文字)：所有 job 子列（包含已結案群裡 claim 的 job）。"""
+    """(含 guide 縮排的顯示寬度, 文字)：所有 job 子列（包含各群組底下 claim 的 job）。"""
     for spec in specs:
-        for child in spec.children:
-            if "/job/" in child.key:
-                text = "".join(t for t, _ in child.segments)
-                yield _GUIDE * depth + _display_width(text), text
-        if spec.key == "__closed__":
-            yield from _job_rows(spec.children, depth + 1)
+        if "/job/" in spec.key:
+            text = "".join(t for t, _ in spec.segments)
+            yield _GUIDE * (depth - 1) + _display_width(text), text
+        yield from _job_rows(spec.children, depth + 1)
 
 
 @pytest.mark.parametrize("width", [24, 40, 60, 88, 200])
@@ -830,10 +850,11 @@ class TreeHorizontalOverflowTests(unittest.IsolatedAsyncioTestCase):
                 panel = app.query_one("#global-jobs", JobsPanel)
                 panel.set_nodes(lambda w: build_claim_nodes(view, w))
                 await pilot.pause()
-                for node in panel.root.children:
+                pending = list(panel.root.children)
+                while pending:  # 全部展開（含 repo／issue 群與 job 子列）
+                    node = pending.pop()
                     node.expand()
-                    for child in node.children:
-                        child.expand()
+                    pending.extend(node.children)
                 await pilot.pause()
                 assert panel.virtual_size.width <= panel.size.width, (width, panel.virtual_size, panel.size)
 
@@ -1283,15 +1304,22 @@ def test_same_branch_name_in_two_repos_never_crosses_rows(width):
         details=details,
         now=1_090,
     )
-    rows = {spec.key: spec for spec in build_claim_nodes(view, width)}
-    alpha, beta = rows["claim-alpha-7"], rows["claim-beta-7"]
+    specs = build_claim_nodes(view, width)
+    alpha_group = _node(specs, "open/repo/owner/alpha-repo")
+    beta_group = _node(specs, "open/repo/owner/beta-repo")
+    assert "alpha-repo" in _row_text(alpha_group) and "beta" not in _text(alpha_group)
+    assert "beta-repo" in _row_text(beta_group) and "alpha" not in _text(beta_group)
+    alpha, = alpha_group.children
+    beta, = beta_group.children
+    assert (alpha.key, beta.key) == ("claim-alpha-7", "claim-beta-7")
 
-    # 主列：自己的 repo、claim、共用分支與推導時間都在；另一庫的名稱與 claim 不在。
+    # repo 在群組標題，列內只列自己的 claim、共用分支與推導時間。
     alpha_row, beta_row = _row_text(alpha), _row_text(beta)
-    assert "alpha-repo" in alpha_row and "claim-alpha-7" in alpha_row and shared_branch in alpha_row
+    assert "alpha-repo" not in alpha_row and "claim-alpha-7" in alpha_row and shared_branch in alpha_row
     assert "beta" not in alpha_row and "claim-beta-7" not in alpha_row
-    assert "beta-repo" in beta_row and "claim-beta-7" in beta_row and shared_branch in beta_row
+    assert "beta-repo" not in beta_row and "claim-beta-7" in beta_row and shared_branch in beta_row
     assert "alpha" not in beta_row and "claim-alpha-7" not in beta_row
+    assert "推導 1m前" in alpha_row and "推導 1m前" in beta_row
 
     # 子列：自己的 job、stage／persona／model 與原因可見；另一庫的 job 與原因不在這棵子樹。
     alpha_children = [_text(child) for child in alpha.children]
@@ -1302,3 +1330,230 @@ def test_same_branch_name_in_two_repos_never_crosses_rows(width):
     assert "• 等待啟動 job-beta-2#2 · review · reviewer · claude/m-beta" in beta_children
     assert "↳ 受阻：等待 beta 上游 CI 結果" in beta_children
     assert not any("alpha" in text or "job-alpha-1" in text or "m-alpha" in text for text in beta_children)
+
+
+# -- JOBS 依 repo → issue 分群（paulshaclaw#407） ----------------------------------------
+
+
+def _skeleton(specs):
+    """樹的骨架：只留群組與 claim 列的 key（略過 job／原因子列），用來固定結構與順序。"""
+    return [(spec.key, _skeleton(spec.children)) for spec in specs if not _is_detail(spec)]
+
+
+def _flat(specs):
+    for spec in specs:
+        yield spec
+        yield from _flat(spec.children)
+
+
+def _labels(specs):
+    """群組標題文字（略過 glyph）。"""
+    return ["".join(t for t, _ in spec.segments[1:]) for spec in specs]
+
+
+def _grouped_view(now=1_035):
+    """合成的多 repo 面板：兩個同名 project、一個缺 repo、同 issue 兩張＋單張、已結案一張。"""
+    claims = [
+        claim_status("claim-b1", repo="beta/tools", derived_unix=1_000),
+        claim_status("claim-c1", repo="solo", derived_unix=1_000, rendered={"actions": ["x"], "blocked_reasons": [NO_LEGAL_PATH]}),
+        claim_status(
+            "claim-a1", repo="alpha/tools", issue="alpha/tools#5", target_branch="feature/5-x", derived_unix=1_000,
+            running_jobs=[{"job": "job-1", "attempt": 1}],
+        ),
+        claim_status("claim-a2", repo="alpha/tools", issue="alpha/tools#5", target_branch="feature/5-y", derived_unix=1_000),
+        claim_status("claim-a3", repo="alpha/tools", issue="alpha/tools#6", derived_unix=1_000),
+        claim_status("claim-n1", derived_unix=1_000),
+        claim_status("claim-d1", repo="solo", derived_unix=1_000, closure={"done": {"merge_commit": "c"}}),
+    ]
+    return jobs_view_from(claims, [["claim-b1", {"final_approval": "ship-1"}]], now=now)
+
+
+def test_repos_group_in_priority_order_with_owner_qualified_names_and_counts():
+    specs = build_claim_nodes(_grouped_view(), 120)
+    assert _skeleton(specs) == [
+        ("open/repo/beta/tools", [("claim-b1", [])]),
+        ("open/repo/solo", [("claim-c1", [])]),
+        (
+            "open/repo/alpha/tools",
+            [
+                ("open/repo/alpha/tools/issue/alpha/tools#5", [("claim-a1", []), ("claim-a2", [])]),
+                ("claim-a3", []),
+            ],
+        ),
+        ("open/repo/--", [("claim-n1", [])]),
+        ("__closed__", [("claim-d1", [])]),  # 已結案只有一個 repo：不畫 repo 層
+    ]
+    # 同名 project（tools）來自不同 owner → 完整 owner/name；標題列帶未結案數與非零的待回答／需處理／執行中。
+    assert _labels(specs[:4]) == [
+        "beta/tools · 未結案 1 · 待回答 1",
+        "solo · 未結案 1 · 需處理 1",
+        "alpha/tools · 未結案 3 · 執行中 1",
+        "-- · 未結案 1",
+    ]
+    assert all(spec.expand for spec in specs[:4]) and not specs[4].expand
+
+
+def test_issue_group_needs_two_open_claims_and_singles_keep_their_issue_number():
+    specs = build_claim_nodes(_grouped_view(), 200)
+    alpha = _node(specs, "open/repo/alpha/tools")
+    group = _node(specs, "open/repo/alpha/tools/issue/alpha/tools#5")
+    assert _labels([group]) == ["#5 · 2 張"] and group.expand
+    single = _node(specs, "claim-a3")
+    assert "#6" in _row_text(single) and "tools" not in _row_text(single)
+    for child, branch in zip(group.children, ("feature/5-x", "feature/5-y"), strict=True):
+        row = _row_text(child)
+        assert branch in row and "#5" not in row and "tools" not in row
+    assert [child.key for child in alpha.children] == [group.key, "claim-a3"]
+
+
+def test_closed_single_issues_keep_their_number_before_a_long_branch():
+    done = {"done": {"merge_commit": "c"}}
+    branch = "feature/" + "long-" * 12
+    view = jobs_view_from(
+        [
+            claim_status("claim-a", repo="org/sample-project", issue="129", target_branch=branch, closure=done, derived_unix=1_000),
+            claim_status("claim-b", repo="org/sample-project", issue="org/sample-project#144", target_branch=branch, closure=done, derived_unix=1_000),
+            claim_status("claim-" + "x" * 44, repo="org/other", closure=done, derived_unix=1_000),
+        ],
+        now=1_090,
+    )
+    # 120 欄含邊框、留白與捲動條，面板內可寫 114 欄。
+    narrow = build_claim_nodes(view, 114)
+    wide = build_claim_nodes(view, 220)
+    for key, issue in (("claim-a", "#129"), ("claim-b", "#144")):
+        row = _row_text(_node(narrow, key))
+        assert issue in row and "推導 1m前" in row
+        assert "sample-project" not in row and "feature/" not in row
+        assert f"{issue} · {branch}" in _row_text(_node(wide, key))
+        exact = _display_width(row.replace(" …", "")) + 4  # 最近結案與 repo 的 guide
+        assert issue in _row_text(_node(build_claim_nodes(view, exact), key))
+
+
+def test_claims_without_repo_form_their_own_group_and_single_repo_has_no_repo_layer():
+    view = jobs_view_from(
+        [claim_status("claim-x", repo="owner/only", issue="owner/only#1", derived_unix=1_000), claim_status("claim-y", repo="owner/only", issue="owner/only#1", derived_unix=1_000)]
+    )
+    specs = build_claim_nodes(view, 120)
+    assert _skeleton(specs) == [("open/issue/owner/only#1", [("claim-x", []), ("claim-y", [])])]
+    assert _labels(specs) == ["#1 · 2 張"]  # 只有一個 repo：頂層直接是 issue 群，沒有 repo 層
+
+    missing = jobs_view_from([claim_status("claim-m", derived_unix=1_000), claim_status("claim-r", repo="owner/r", derived_unix=1_000)])
+    # 缺 repo 的 claim 自成「--」群；兩個群依各自最優先的 claim（view 順序）排列。
+    assert _skeleton(build_claim_nodes(missing, 120)) == [
+        ("open/repo/--", [("claim-m", [])]),
+        ("open/repo/owner/r", [("claim-r", [])]),
+    ]
+
+
+def test_all_closed_leaves_only_the_collapsed_group_with_repo_and_issue_layers():
+    done = {"done": {"merge_commit": "c"}}
+    view = jobs_view_from(
+        [
+            claim_status("claim-p", repo="alpha/tools", issue="alpha/tools#2", closure=done, derived_unix=1_000),
+            claim_status("claim-q", repo="alpha/tools", issue="alpha/tools#2", closure=done, derived_unix=1_000),
+            claim_status("claim-r", repo="beta/tools", closure=done, derived_unix=1_000),
+        ]
+    )
+    specs = build_claim_nodes(view, 120)
+    assert [spec.key for spec in specs] == ["__closed__"] and specs[0].expand is False
+    assert _skeleton(specs) == [
+        (
+            "__closed__",
+            [
+                (
+                    "closed/repo/alpha/tools",
+                    [("closed/repo/alpha/tools/issue/alpha/tools#2", [("claim-p", []), ("claim-q", [])])],
+                ),
+                ("closed/repo/beta/tools", [("claim-r", [])]),
+            ],
+        )
+    ]
+    assert all(not node.expand for node in _flat(specs[0].children))
+    assert _labels(specs[0].children) == ["alpha/tools · 已結案 2", "beta/tools · 已結案 1"]
+
+
+def test_repo_group_order_follows_the_top_priority_claim_even_when_it_comes_later():
+    """alpha 的一般 claim 原本排在前面；但 beta 的待回答最優先，beta 群就排到最前。"""
+    view = jobs_view_from(
+        [
+            claim_status("claim-alpha-plain", repo="alpha/x", derived_unix=1_000),
+            claim_status("claim-beta-ask", repo="beta/x", derived_unix=1_000),
+            claim_status("claim-alpha-running", repo="alpha/x", derived_unix=1_000, running_jobs=[{"job": "j", "attempt": 1}]),
+        ],
+        [["claim-beta-ask", {"final_approval": "ship-1"}]],
+    )
+    specs = build_claim_nodes(view, 120)
+    assert [spec.key for spec in specs] == ["open/repo/beta/x", "open/repo/alpha/x"]
+    # 群內順序沿用 view.claims（需要處理、執行中、其他）。
+    assert [child.key for child in specs[1].children] == ["claim-alpha-running", "claim-alpha-plain"]
+
+
+def test_group_titles_are_bold_only_when_they_need_attention():
+    specs = build_claim_nodes(_grouped_view(), 120)
+    assert _node(specs, "open/repo/beta/tools").segments[1][1] == "bold"
+    assert _node(specs, "open/repo/alpha/tools").segments[1][1] == ""  # 執行中但無需處理
+
+
+#: 最深一層（repo → issue → claim）的 claim 列：guide 4 + 對齊補白 2 + glyph 2 + 「推導 35s前」10。
+#: 低於這個寬度時推導時間不可能完整顯示，只保證不超寬；這之上一律完整保留。
+FRESHNESS_FLOOR = 18
+#: 最深一層的 guide（4）＋展開箭頭／補白（2）；更窄的面板連縮排都放不下，只保證截到面板寬。
+GUIDE_FLOOR = 6
+
+
+@pytest.mark.parametrize("width", list(range(GUIDE_FLOOR, 131)))
+def test_every_row_fits_any_width_with_guides_and_arrow_and_claims_keep_freshness(width):
+    for view in (_grouped_view(), _crowded_view()):
+        claim_keys = {claim.claim for claim in view.claims}
+        specs = build_claim_nodes(view, width)
+        rows = list(_main_rows(specs))
+        assert claim_keys <= {spec.key for _, _, spec, _ in rows}, width
+        for row_width, text, spec, depth in rows:
+            assert row_width <= width, (width, depth, text)
+            if spec.key in claim_keys and width >= FRESHNESS_FLOOR:
+                assert "推導 35s前" in text or "推導 1m前" in text, (width, depth, text)
+
+
+def test_node_keys_are_unique_and_identical_across_builds_and_widths():
+    def keys(specs):
+        return [spec.key for spec in _flat(specs)]
+
+    first = keys(build_claim_nodes(_grouped_view(), 88))
+    assert first == keys(build_claim_nodes(_grouped_view(), 88))
+    assert len(first) == len(set(first))
+    assert keys(build_claim_nodes(_grouped_view(), 40)) == first == keys(build_claim_nodes(_grouped_view(), 200))
+
+
+def _big_view(count: int):
+    claims = []
+    for index in range(count):
+        repo = f"owner{index % 8}/repo{index % 5}"  # 同名 project 來自不同 owner
+        claims.append(
+            claim_status(
+                f"claim-{index:05d}",
+                repo=repo,
+                issue=f"{repo}#{index % 50}",
+                target_branch=f"feature/{index}-x",
+                derived_unix=1_000,
+                closure={"reject": {"reason": "r", "decided_by": "d"}} if index % 5 == 0 else None,
+                running_jobs=[{"job": f"job-{index:05d}", "attempt": 1}] if index % 3 == 0 else [],
+            )
+        )
+    return jobs_view_from(claims)
+
+
+def test_rebuilding_thousands_of_grouped_claims_stays_linear():
+    small, large = _big_view(1_000), _big_view(4_000)
+
+    def best_of(view, runs=5):
+        timings = []
+        for _ in range(runs):
+            started = time.perf_counter()
+            build_claim_nodes(view, 120)
+            timings.append(time.perf_counter() - started)
+        return min(timings)
+
+    t_small, t_large = best_of(small), best_of(large)
+    assert t_large < 1.5, t_large
+    # 線性時 4 倍資料約 4 倍時間；O(n²) 會約 16 倍。門檻寬鬆，只防退化。
+    assert t_large < 10 * max(t_small, 1e-4), (t_small, t_large)
