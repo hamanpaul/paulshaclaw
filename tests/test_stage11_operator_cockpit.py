@@ -724,7 +724,8 @@ class Stage11StateTests(unittest.TestCase):
         )
         state = CockpitState.from_panes(panes, cockpit_pane_id="%0", cockpit_session_name="main")
 
-        self.assertEqual(format_work_pane_subtitle(state), "main:0 · 1 panes")
+        # 首列（active %4）計入：與 WORK 清單列數一致（active + 候選 %1）。
+        self.assertEqual(format_work_pane_subtitle(state), "main:0 · 2 panes")
 
     def test_help_modal_lists_all_bindings(self) -> None:
         """up/down/enter 不再是 App 層 BINDINGS（WORK／JOBS 各自的 focused widget 原生
@@ -958,18 +959,17 @@ class Stage11AppTests(unittest.IsolatedAsyncioTestCase):
             clock=lambda: 12.5,
         )
 
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
             work_list = app.query_one("#work-list")
-            clicked_item = work_list.children[2]
 
             self.assertEqual(work_list.index, 1)
             self.assertEqual(app.state.selected_pane.pane_id, "%1")
 
-            event = WorkItem._ChildClicked(clicked_item)
-            work_list._on_list_item__child_clicked(event)
+            # 真實點擊：單擊只移動游標，不得被當成雙擊。
+            await pilot.click("#row-2")
             await pilot.pause()
 
-            self.assertTrue(event._stop_propagation)
             self.assertEqual(work_list.index, 2)
             self.assertEqual(app.state.selected_pane.pane_id, "%2")
 
@@ -1009,6 +1009,7 @@ class Stage11AppTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
 
             self.assertTrue(event._stop_propagation)
+            self.assertTrue(event._no_default_action)
             self.assertEqual(work_list.index, 2)
             self.assertEqual(app.state.selected_pane.pane_id, "%2")
 

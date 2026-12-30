@@ -141,3 +141,10 @@ cockpit 現行版面是左右欄：左 WORK 清單、右 DETAIL（選中 pane �
 4. WSL2 + Windows Terminal + tmux 滑鼠轉發鏈：影響的是「點擊是否到達 app」（現況滑鼠選取已在用、`mouse on` 已開），非本設計新增面；若環境不轉發，鍵盤路徑完整可用——降級安全。
 5. **點擊排隊壓縮（接受、列管）**：事件迴圈阻塞無硬上限，極端阻塞下同 pane 兩次慢擊可能被誤判為雙擊。影響：一次非預期 swap（對象即使用者連點的 pane）；`_displacement` 追蹤有效時下一次 activate 歸位，恰逢脫離追蹤情境則計入 §4.3 殘留預算（與 §3.2 影響分析同一措辭）。不設 hard timeout／事件時間戳。
 6. **`Selected×2 → swap` 因果邊（接受、列管）**：雙擊功能定義本身；假想「意外訊息重複」故障會被升級為一次可逆、受歸位保護的 candidate swap（§3.1(c) 影響分析）。現系統無已知非滑鼠 producer（textual 原始碼窮舉＋repo 掃描），發生前提是未來引入重複發送 `Selected` 的缺陷程式碼。
+
+## 9. 實作修正（paulshaclaw#409）
+
+- **單擊送出兩次 `Selected` 的根因**：`WorkListView._on_list_item__child_clicked` 先前在正常路徑呼叫 `super()`。Textual 的訊息分派依 MRO 會自行接著執行父類同名處理函式（`message_pump._get_dispatch_methods`），於是父類處理函式跑兩次、各 post 一次 `Selected`，單擊即被 `on_list_view_selected` 當成雙擊而觸發 swap。修正：覆寫不再呼叫 `super()`；正常列只交由 Textual 分派父類處理（設 index、post 一次 `Selected`）。列已不在清單中時，同時呼叫 `event.stop()` 與 `event.prevent_default()`（後者阻止父類處理函式執行）。
+- **行為不變量**：單擊只移動游標；0.4 秒內雙擊同一列才切換；雙擊 active 首列不動作；切換與自動復原（§4）邏輯不變。
+- **WORK 清單呈現**：active 首列不再顯示 `ACTIVE` 字樣，前綴 `●`（綠色）與候選列的 `›`／空白同佔兩格，session 起始欄與其他列相同。WORK 面板底部副標的 panes 數＝active（若有）＋候選列數，與畫面列數一致；無 active 時的 `⚠` 降級提示不變。
+- **測試**：`tests/test_cockpit_work_click.py` 以 `pilot.click` 與 `press("enter")` 驗證上述行為，並對 `CockpitApp.on_list_view_selected` 計數以確認單擊只產生一次 `Selected`。
