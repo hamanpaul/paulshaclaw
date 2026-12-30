@@ -10,9 +10,15 @@ from pathlib import Path
 from unittest import mock
 
 from paulshaclaw.bot.telegram import TelegramCommandRouter
+from paulshaclaw.core import agent_attach
+from paulshaclaw.core.agent_attach import AttachedAgent
 from paulshaclaw.core.config import load_config
 from paulshaclaw.core.daemon import PaulShiaBroDaemon
 from paulshaclaw.tui.view import render_pane_task_view
+
+
+def _attach_state(pane_id: str = "%160", pane_pid: int = 9001) -> AttachedAgent:
+    return AttachedAgent(pane_id=pane_id, pane_pid=pane_pid, agent="claude", attached_at=0.0)
 
 
 class FakeTmateManager:
@@ -71,6 +77,9 @@ def write_config_file() -> Path:
         handle.close()
     return Path(handle.name)
 
+
+# #410 follow-up：候選清單以 pane ID、PID、前景指令與 tty 取得。
+LIST_PANES_FORMAT = "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_tty}"
 
 class Stage1SmokeTest(unittest.TestCase):
     def _default_agent_launch_command(self, *extra: str) -> str:
@@ -215,7 +224,9 @@ class Stage1SmokeTest(unittest.TestCase):
         self._isolate_bro_queue_root()
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", return_value=("%9", 4242)),
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]),
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True, "pane_id": "%9", "sent": "ignored"}) as send_mock,
             mock.patch.object(daemon, "_pane_tail_text", return_value="[bro:1001] 請幫我整理狀態"),
         ):
@@ -231,7 +242,7 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon._agent_pane_id = "%9"
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", return_value=None),
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[]),
             mock.patch.object(daemon, "_send_to_pane") as send_mock,
         ):
             result = daemon.route_to_agent(user_id=1001, text="請幫我整理狀態")
@@ -247,7 +258,9 @@ class Stage1SmokeTest(unittest.TestCase):
         self._isolate_bro_queue_root()
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process") as detect_mock,
+            mock.patch.object(daemon, "_detect_agent_panes") as detect_mock,
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True}) as send_mock,
             mock.patch.object(daemon, "_pane_tail_text", return_value="[bro:1001] 指定 pane"),
         ):
@@ -265,7 +278,9 @@ class Stage1SmokeTest(unittest.TestCase):
         self._isolate_bro_queue_root()
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", return_value=("%9", 4242)) as detect_mock,
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]) as detect_mock,
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True}) as send_mock,
             mock.patch.object(daemon, "_pane_tail_text", return_value="[bro:1001] hi"),
         ):
@@ -283,7 +298,9 @@ class Stage1SmokeTest(unittest.TestCase):
         self._isolate_bro_queue_root()
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", return_value=("%9", 4242)),
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]),
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True}),
             mock.patch.object(daemon, "_pane_tail_text", return_value=""),
         ):
@@ -305,7 +322,9 @@ class Stage1SmokeTest(unittest.TestCase):
         self._isolate_bro_queue_root()
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", return_value=("%9", 4242)),
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]),
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True}),
             mock.patch.object(daemon, "_pane_tail_text", return_value=""),
         ):
@@ -316,6 +335,7 @@ class Stage1SmokeTest(unittest.TestCase):
         # pane 恢復 idle：capture 現在驗得到訊息了。
         result = bro_queue.flush(
             "%9",
+            resolve_pid=lambda pane_id: 9001,
             send=lambda pane_id, message: True,
             capture=lambda pane_id: "[bro:1001] hello",
         )
@@ -331,7 +351,9 @@ class Stage1SmokeTest(unittest.TestCase):
         self._isolate_bro_queue_root()
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", return_value=("%9", 4242)),
+            mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]),
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
             mock.patch.object(daemon, "_send_to_pane", side_effect=ValueError("tmux not found")),
         ):
             with self.assertRaisesRegex(ValueError, "tmux not found"):
@@ -464,7 +486,7 @@ class Stage1SmokeTest(unittest.TestCase):
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
-        with mock.patch.object(daemon, "_detect_agent_process", return_value=("%9", 4242)):
+        with mock.patch.object(daemon, "_detect_agent_panes", return_value=[("%9", 9001, 4242)]):
             result = daemon.handle_command("/agent status")
 
         self.assertTrue(result["ok"])
@@ -479,7 +501,7 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         daemon._agent_pane_id = "%9"
 
-        with mock.patch.object(daemon, "_detect_agent_process", return_value=None):
+        with mock.patch.object(daemon, "_detect_agent_panes", return_value=[]):
             result = daemon.handle_command("/agent status")
 
         self.assertTrue(result["ok"])
@@ -551,7 +573,8 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon._agent_pane_id = "%9"
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", side_effect=[("%9", 4242), None]) as detect_mock,
+            mock.patch.object(daemon, "_detect_agent_panes", side_effect=[[("%9", 9001, 4242)], []]) as detect_mock,
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True, "pane_id": "%9", "sent": "exit"}) as send_mock,
         ):
             result = daemon.handle_command("/agent stop")
@@ -572,7 +595,8 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon._agent_pane_id = "%9"
 
         with (
-            mock.patch.object(daemon, "_detect_agent_process", side_effect=[("%9", 4242), ("%9", 4242), ("%9", 4242)]) as detect_mock,
+            mock.patch.object(daemon, "_detect_agent_panes", side_effect=[[("%9", 9001, 4242)]] * 3) as detect_mock,
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True, "pane_id": "%9", "sent": "exit"}) as send_mock,
         ):
             result = daemon.handle_command("/agent stop")
@@ -591,7 +615,7 @@ class Stage1SmokeTest(unittest.TestCase):
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
-        with mock.patch.object(daemon, "_detect_agent_process", return_value=None):
+        with mock.patch.object(daemon, "_detect_agent_panes", return_value=[]):
             result = daemon.handle_command("/agent stop")
 
         self.assertTrue(result["ok"])
@@ -657,7 +681,10 @@ class Stage1SmokeTest(unittest.TestCase):
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
-        with mock.patch.object(daemon, "_pane_current_command", return_value="claude"):
+        with (
+            mock.patch.object(daemon, "_pane_current_command", return_value="claude"),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
+        ):
             result = daemon.handle_command("/agent attach %160")
 
         self.assertTrue(result["ok"])
@@ -666,6 +693,9 @@ class Stage1SmokeTest(unittest.TestCase):
         self.assertTrue(result["attached"])
         self.assertEqual(result["pane_id"], "%160")
         self.assertEqual(daemon._attached_pane_id, "%160")
+        self.assertEqual(daemon._attached.pane_pid, 9001)
+        saved = agent_attach.load_attachment()
+        self.assertEqual((saved.pane_id, saved.pane_pid), ("%160", 9001))
 
     def test_agent_attach_rejects_idle_shell_pane(self) -> None:
         """attach 到 shell 會讓 Telegram 文字被當 shell 指令執行，必須擋下。"""
@@ -709,7 +739,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_agent_detach_clears_attachment(self) -> None:
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
-        daemon._attached_pane_id = "%160"
+        daemon._attached = _attach_state()
 
         result = daemon.handle_command("/agent detach")
 
@@ -732,7 +762,7 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_agent_detach_rejects_arguments(self) -> None:
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
-        daemon._attached_pane_id = "%160"
+        daemon._attached = _attach_state()
 
         with self.assertRaisesRegex(ValueError, "不接受參數"):
             daemon.handle_command("/agent detach %160")
@@ -742,31 +772,59 @@ class Stage1SmokeTest(unittest.TestCase):
     def test_agent_status_reports_attached_pane_without_autodetect(self) -> None:
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
-        daemon._attached_pane_id = "%160"
+        daemon._attached = _attach_state()
 
-        for current_command, state in (("claude", "running"), ("bash", "stopped"), (None, "stopped")):
-            with self.subTest(current_command=current_command):
+        with (
+            mock.patch.object(daemon, "_pane_current_command", return_value="claude"),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
+            mock.patch.object(daemon, "_detect_agent_panes") as detect_mock,
+        ):
+            result = daemon.handle_command("/agent status")
+
+        detect_mock.assert_not_called()
+        self.assertTrue(result["attached"])
+        self.assertEqual(result["pane_id"], "%160")
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(daemon._attached_pane_id, "%160")
+
+    def test_agent_status_marks_invalid_attachment_lost_without_autodetect(self) -> None:
+        config_path = self.make_config_path()
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
+
+        cases = (
+            ("bash", 9001, "目前沒有 agent 在跑"),
+            (None, 9001, "不存在或無法存取"),
+            ("claude", 7777, "pane ID 可能已被重用"),
+        )
+        for current_command, pane_pid, reason in cases:
+            with self.subTest(current_command=current_command, pane_pid=pane_pid):
+                daemon._attached = _attach_state()
                 with (
                     mock.patch.object(daemon, "_pane_current_command", return_value=current_command),
-                    mock.patch.object(daemon, "_detect_agent_process") as detect_mock,
+                    mock.patch.object(daemon, "_pane_pid", return_value=pane_pid),
+                    mock.patch.object(daemon, "_detect_agent_panes") as detect_mock,
                 ):
                     result = daemon.handle_command("/agent status")
 
                 detect_mock.assert_not_called()
-                self.assertTrue(result["attached"])
-                self.assertEqual(result["pane_id"], "%160")
-                self.assertEqual(result["state"], state)
-                self.assertEqual(daemon._attached_pane_id, "%160")
+                self.assertTrue(result["attach_invalid"])
+                self.assertIn(reason, result["attach_problem"])
+                self.assertEqual(result["state"], "stopped")
+                self.assertFalse(result["running"])
+                # 失效後保留標記（不退回自動偵測），直到使用者重新 attach 或 detach。
+                self.assertIsNotNone(daemon._attached.lost)
+                self.assertEqual(agent_attach.load_attachment().lost, daemon._attached.lost)
 
     def test_daemon_route_to_agent_uses_attached_pane_without_autodetect(self) -> None:
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
-        daemon._attached_pane_id = "%160"
+        daemon._attached = _attach_state()
         self._isolate_bro_queue_root()
 
         with (
             mock.patch.object(daemon, "_pane_current_command", return_value="claude"),
-            mock.patch.object(daemon, "_detect_agent_process") as detect_mock,
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
+            mock.patch.object(daemon, "_detect_agent_panes") as detect_mock,
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True}) as send_mock,
             mock.patch.object(daemon, "_pane_tail_text", return_value="[bro:1001] hi"),
         ):
@@ -777,17 +835,19 @@ class Stage1SmokeTest(unittest.TestCase):
         self.assertEqual(result, "…")
 
     def test_daemon_route_to_agent_refuses_when_attached_pane_has_no_agent(self) -> None:
-        """agent 結束後 pane 退回 shell（或 pane 消失）時，不得把訊息打進去。"""
+        """agent 結束後 pane 退回 shell（或 pane 消失）時，不得把訊息打進去，attach 也要失效。"""
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
-        daemon._attached_pane_id = "%160"
+        daemon._attached = _attach_state()
         self._isolate_bro_queue_root()
 
         for current_command in ("bash", "-bash", None):
             with self.subTest(current_command=current_command):
+                daemon._attached = _attach_state()
                 with (
                     mock.patch.object(daemon, "_pane_current_command", return_value=current_command),
-                    mock.patch.object(daemon, "_detect_agent_process") as detect_mock,
+                    mock.patch.object(daemon, "_pane_pid", return_value=9001),
+                    mock.patch.object(daemon, "_detect_agent_panes") as detect_mock,
                     mock.patch.object(daemon, "_send_to_pane") as send_mock,
                 ):
                     result = daemon.route_to_agent(user_id=1001, text="hi")
@@ -795,17 +855,40 @@ class Stage1SmokeTest(unittest.TestCase):
                 detect_mock.assert_not_called()
                 send_mock.assert_not_called()
                 self.assertIn("%160", result)
-                self.assertIn("/agent detach", result)
-                self.assertEqual(daemon._attached_pane_id, "%160")
+                self.assertIn("attach 已失效", result)
+                self.assertIn("不會自動改用其他 agent", result)
+                self.assertIsNotNone(daemon._attached.lost)
+
+    def test_daemon_route_to_agent_refuses_when_attached_pane_id_was_reused(self) -> None:
+        """pane ID 被重用（PID 對不上）時不能沿用舊 attach，也不退回自動偵測。"""
+        config_path = self.make_config_path()
+        daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
+        daemon._attached = _attach_state()
+        self._isolate_bro_queue_root()
+
+        with (
+            mock.patch.object(daemon, "_pane_current_command", return_value="claude"),
+            mock.patch.object(daemon, "_pane_pid", return_value=7777),
+            mock.patch.object(daemon, "_detect_agent_panes") as detect_mock,
+            mock.patch.object(daemon, "_send_to_pane") as send_mock,
+        ):
+            result = daemon.route_to_agent(user_id=1001, text="hi")
+
+        detect_mock.assert_not_called()
+        send_mock.assert_not_called()
+        self.assertIn("pane ID 可能已被重用", result)
+        self.assertIsNotNone(daemon._attached.lost)
 
     def test_daemon_route_to_agent_explicit_pane_id_overrides_attachment(self) -> None:
         """#34 reply-to 指定的 pane 比 attach 更具體，維持優先。"""
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
-        daemon._attached_pane_id = "%160"
+        daemon._attached = _attach_state()
         self._isolate_bro_queue_root()
 
         with (
+            mock.patch.object(daemon, "_verify_pane", return_value=None),
+            mock.patch.object(daemon, "_pane_pid", return_value=9001),
             mock.patch.object(daemon, "_send_to_pane", return_value={"ok": True}) as send_mock,
             mock.patch.object(daemon, "_pane_tail_text", return_value="[bro:1001] hi"),
         ):
@@ -828,8 +911,8 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
-                return subprocess.CompletedProcess(command, 0, stdout="%1 101\n%2 202\n", stderr="")
+            if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
+                return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tbash\t/dev/pts/1\n%2\t202\tbash\t/dev/pts/2\n", stderr="")
             if command == ["ps", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
@@ -846,6 +929,8 @@ class Stage1SmokeTest(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, stdout="python\n", stderr="")
             if command == ["pgrep", "-P", "212", "-a"]:
                 raise subprocess.CalledProcessError(1, command, output="", stderr="")
+            if command[:2] == ["ps", "-e"]:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
         with mock.patch("paulshaclaw.core.daemon.subprocess.run", side_effect=fake_run):
@@ -858,8 +943,8 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
-                return subprocess.CompletedProcess(command, 0, stdout="%1 101\n%2 202\n", stderr="")
+            if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
+                return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude-gemma4\t/dev/pts/1\n%2\t202\tbash\t/dev/pts/2\n", stderr="")
             if command == ["ps", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
@@ -870,6 +955,8 @@ class Stage1SmokeTest(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, stdout="112 claude-gemma4 --project stage1\n", stderr="")
             if command == ["ps", "-p", "112", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="claude-gemma4 --project stage1\n", stderr="")
+            if command[:2] == ["ps", "-e"]:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
         with mock.patch("paulshaclaw.core.daemon.subprocess.run", side_effect=fake_run):
@@ -882,8 +969,8 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
-                return subprocess.CompletedProcess(command, 0, stdout="%1 101\n", stderr="")
+            if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
+                return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude.exe\t/dev/pts/1\n", stderr="")
             if command == ["ps", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
@@ -905,6 +992,8 @@ class Stage1SmokeTest(unittest.TestCase):
                     stdout="/opt/claude/bin/claude.exe --settings /opt/paul_chen/.claude-gemma4/settings.json\n",
                     stderr="",
                 )
+            if command[:2] == ["ps", "-e"]:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
         with mock.patch("paulshaclaw.core.daemon.subprocess.run", side_effect=fake_run):
@@ -917,10 +1006,12 @@ class Stage1SmokeTest(unittest.TestCase):
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
 
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
-                return subprocess.CompletedProcess(command, 0, stdout="%1 101\n", stderr="")
+            if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
+                return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude-gemma4\t/dev/pts/1\n", stderr="")
             if command == ["ps", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="/repo/scripts/claude-gemma4 --project stage1\n", stderr="")
+            if command[:2] == ["ps", "-e"]:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
         with mock.patch("paulshaclaw.core.daemon.subprocess.run", side_effect=fake_run):
@@ -949,10 +1040,12 @@ class Stage1SmokeTest(unittest.TestCase):
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
-                return subprocess.CompletedProcess(command, 0, stdout="%1 101\n", stderr="")
+            if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
+                return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tpython3\t/dev/pts/1\n", stderr="")
             if command == ["ps", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="python3 -m demo.agent\n", stderr="")
+            if command[:2] == ["ps", "-e"]:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
         with (
@@ -967,12 +1060,14 @@ class Stage1SmokeTest(unittest.TestCase):
         config_path = self.make_config_path()
         daemon = PaulShiaBroDaemon(config=load_config(config_path=config_path))
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            if command == ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]:
-                return subprocess.CompletedProcess(command, 0, stdout="%1 101\n", stderr="")
+            if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
+                return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude-gemma4\t/dev/pts/1\n", stderr="")
             if command == ["ps", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="/repo/scripts/claude-gemma4 --project stage1\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
                 raise subprocess.CalledProcessError(1, command, output="", stderr="")
+            if command[:2] == ["ps", "-e"]:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
         with (

@@ -102,7 +102,7 @@ class CommandRegistryTests(unittest.TestCase):
         help_text = registry.render_help()
         self.assertIn("/help [command] - 列出可用命令，或顯示單一命令用法", help_text)
         self.assertIn("/manager [status|tick] - 查看 Thala 編排狀態（tick 已於 Thala M6 停用）", help_text)
-        self.assertIn("/agent [start %pane|startf %pane|attach %pane|detach|stop|status] - 管理控制 agent session（claude-gemma4 或 attach 既有 pane）", help_text)
+        self.assertIn("/agent [start %pane|startf %pane|attach %pane|detach|stop|status] - 管理控制 agent session（start 成功即 attach；多個 agent（Claude、Codex 等）且未 attach 時不自動選，不送訊息也不停止）", help_text)
         self.assertIn("/tmate [status|start|stop]", registry.render_help("/tmate"))
         self.assertEqual(registry.render_help("tmate"), registry.render_help("/tmate"))
 

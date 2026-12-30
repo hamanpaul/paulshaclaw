@@ -244,6 +244,7 @@ class TelegramListener:
         message_pane_map: MessagePaneMap | None = None,
         mem_alert: Callable[[], None] | None = None,
         space_alert: Callable[[], None] | None = None,
+        stale_queue: Callable[[], None] | None = None,
     ) -> None:
         self.client = client
         self.router = router
@@ -257,6 +258,7 @@ class TelegramListener:
         self.queue_alert: Callable[[], None] | None = queue_alert
         self.mem_alert: Callable[[], None] | None = mem_alert
         self.space_alert: Callable[[], None] | None = space_alert
+        self.stale_queue: Callable[[], None] | None = stale_queue
         self.offset: int | None = None
         self.max_backoff = 30.0
 
@@ -276,6 +278,7 @@ class TelegramListener:
             self.process_update(update)
             if next_offset is not None:
                 self.offset = next_offset
+        self._check_stale_queue()
         self._check_queue_backlog()
         self._check_mem_pressure()
         self._check_space_pressure()
@@ -290,7 +293,18 @@ class TelegramListener:
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as error:  # noqa: BLE001
-            logger.error("QUEUE_ALERT_CHECK_ERROR error=%s", error)
+            logger.error("QUEUE_ALERT_CHECK_ERROR error=%s", type(error).__name__)
+
+    def _check_stale_queue(self) -> None:
+        # PID 不符的佇列訊息：移除並告知筆數（一次）。與其他告警相同，失敗不影響訊息路由。
+        if self.stale_queue is None:
+            return
+        try:
+            self.stale_queue()
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as error:  # noqa: BLE001
+            logger.error("STALE_QUEUE_CHECK_ERROR error=%s", type(error).__name__)
 
     def _check_mem_pressure(self) -> None:
         # #379：每輪 polling 結束後檢查主機可用記憶體；與佇列告警相同，告警模組
@@ -356,11 +370,15 @@ class TelegramListener:
         if not isinstance(text, str):
             return
 
-        pane_id = self._resolve_reply_pane(message)
+        target = self._resolve_reply_target(message)
+        pane_id = target.pane_id if target is not None else None
 
         logger.info("IN  user=%d chat=%d text=%r pane=%s", user_id, chat_id, text, pane_id or "auto")
         try:
-            result = self.router.handle_message(user_id=user_id, text=text, pane_id=pane_id)
+            if target is not None and target.pane_pid is not None:
+                result = self.router.handle_message(user_id=user_id, text=text, pane_id=pane_id, pane_pid=target.pane_pid)
+            else:
+                result = self.router.handle_message(user_id=user_id, text=text, pane_id=pane_id)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as error:
@@ -387,11 +405,11 @@ class TelegramListener:
         except TelegramApiError as error:
             logger.error("SEND_ERROR chat=%d error=%s", chat_id, error)
 
-    def _resolve_reply_pane(self, message: Mapping[str, object]) -> str | None:
-        """從 reply_to_message 查 message_id → pane_id 對應表（#34）。
+    def _resolve_reply_target(self, message: Mapping[str, object]) -> PaneTarget | None:
+        """從 reply_to_message 查 message_id → pane 對應表（#34）。
 
-        查無對應、對應表未設定、或訊息非 reply 時回傳 None，
-        由 route_to_agent fallback 自動偵測，既有流程不變。
+        回傳 pane ID 與記錄當時的 pane PID（舊格式沒有 PID 時為 None）。查無對應、
+        對應表未設定、已過期、或訊息非 reply 時回傳 None，由 route_to_agent 依一般規則處理。
         """
         if self.message_pane_map is None:
             return None
@@ -402,7 +420,7 @@ class TelegramListener:
         if not isinstance(replied_message_id, int):
             return None
         try:
-            return self.message_pane_map.lookup_pane_id(replied_message_id)
+            return self.message_pane_map.lookup_target(replied_message_id)
         except (OSError, ValueError) as error:
             logger.error("MESSAGE_PANE_LOOKUP_ERROR message_id=%d error=%s", replied_message_id, error)
             return None
@@ -536,7 +554,7 @@ def build_listener(
     map_path = os.environ.get("PSC_MESSAGE_PANE_MAP_PATH", "").strip() or str(default_message_pane_map_path())
     bindings_store = TelegramChatBindingStore(bindings_path)
     resolved_client = client or TelegramApiClient(settings.token)
-    from paulshaclaw.core.bro_queue_alert import BroQueueAlerter, alert_threshold_seconds
+    from paulshaclaw.core.bro_queue_alert import BroQueueAlerter, StaleQueueNotifier, alert_threshold_seconds
     from paulshaclaw.core.mem_pressure_alert import MemPressureAlerter, is_disabled, thresholds_from_env
 
     alerter = BroQueueAlerter(
@@ -544,6 +562,12 @@ def build_listener(
         bindings=bindings_store,
         allowed_user_ids=config.allowed_user_ids,
         threshold_seconds=alert_threshold_seconds(),
+    )
+    stale_notifier = StaleQueueNotifier(
+        sender=resolved_client,
+        bindings=bindings_store,
+        allowed_user_ids=config.allowed_user_ids,
+        purge=daemon.purge_stale_queues,
     )
     from paulshaclaw.core.space_pressure_alert import SpacePressureAlerter
 
@@ -570,6 +594,7 @@ def build_listener(
         poll_timeout=poll_timeout,
         cleanup=daemon.cleanup_idle_resources,
         queue_alert=alerter.check_and_alert,
+        stale_queue=stale_notifier.check_and_notify,
         message_pane_map=MessagePaneMap(map_path),
         mem_alert=mem_alerter.check_and_alert,
         space_alert=space_alerter.check_and_alert,

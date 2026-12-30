@@ -15,6 +15,10 @@ busy-idle 偵測本身刻意不做：對現場 tmux pane 實測過，claude/gemm
 
 Codex 另走 codex_delivery，以 history 新增的提交紀錄驗收，未決時只查紀錄。
 
+目標 pane 身分（#410 follow-up）：每筆訊息入列時記下 pane 根行程 PID。所有投遞路徑在
+實際送字（含 Codex 貼上）前都比對目前 PID；不符或沒有紀錄（舊格式）的訊息停下、不送、
+不移除。移除只經 `purge_mismatched`，由 daemon 與 listener 呼叫並告知筆數。
+
 其他 pane 驗證機制的邊界（實測結論，別誤讀成「保證恰好一次」）：
 
 - shell pane 送出後文字會 echo，**忙碌中送出也驗得到**，且忙完真的只執行一次
@@ -39,6 +43,7 @@ from typing import Callable, Iterator
 
 from paulshaclaw.config import paths
 from paulshaclaw.core import codex_delivery
+from paulshaclaw.core.agent_attach import pane_pid_of
 
 
 def queue_file(pane_id: str) -> Path:
@@ -86,16 +91,56 @@ def _write_entries(path: Path, entries: list[dict[str, object]]) -> None:
     )
 
 
-def enqueue(pane_id: str, message: str, *, codex: bool = False) -> Path:
-    """把訊息接到 pane 佇列尾端；回傳佇列檔路徑供呼叫端記錄／除錯。"""
+def _entry_pid(entry: dict[str, object]) -> int | None:
+    """入列時記下的 pane PID；缺項或型別不對（舊格式）一律回傳 None。"""
+    pid = entry.get("pane_pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        return pid
+    return None
+
+
+def _matches_live(entry: dict[str, object], live_pid: int | None) -> bool:
+    """訊息是否仍屬於目前這個 pane：必須有入列 PID 且與現在的 pane PID 相同。
+
+    現在的 PID 讀不到（pane 已不存在）時一律視為不符，不送、不猜。
+    """
+    return live_pid is not None and _entry_pid(entry) == live_pid
+
+
+def enqueue(pane_id: str, message: str, *, codex: bool = False, pane_pid: int | None = None) -> Path:
+    """把訊息接到 pane 佇列尾端；回傳佇列檔路徑供呼叫端記錄／除錯。
+
+    `pane_pid` 是入列當下 pane 的根行程 PID。之後任何投遞路徑送字前都要比對它；
+    沒有記錄的訊息不會被送出。
+    """
     with _locked(pane_id):
         path = queue_file(pane_id)
         entries = _read_entries(path)
-        entries.append({"message": message, "queued_at": time.time()})
+        entry: dict[str, object] = {"message": message, "queued_at": time.time()}
+        if pane_pid is not None:
+            entry["pane_pid"] = pane_pid
         if codex:
-            entries[-1]["codex"] = True
+            entry["codex"] = True
+        entries.append(entry)
         _write_entries(path, entries)
     return path
+
+
+def discard_last(pane_id: str, message: str) -> bool:
+    """移除佇列中最後一筆與 `message` 相同的項目；送出前就被擋下的訊息用它撤回入列。
+
+    只在剛呼叫 `enqueue` 後、且 `flush` 因目標 pane 失效而拒絕送出時使用，
+    不影響佇列中其他項目的順序。回傳是否真的移除了一筆。
+    """
+    with _locked(pane_id):
+        path = queue_file(pane_id)
+        entries = _read_entries(path)
+        for index in range(len(entries) - 1, -1, -1):
+            if entries[index].get("message") == message:
+                del entries[index]
+                _write_entries(path, entries)
+                return True
+    return False
 
 
 def _default_send(pane_id: str, message: str) -> bool:
@@ -137,6 +182,14 @@ class FlushResult:
     delivered: int
     remaining: int
     pending_seconds: float | None  # 佇列最前面那筆已經等了多久
+    #: 最前面那筆的入列 PID 與目前 pane 不符（或沒有記錄）而停下。停下時不移除，
+    #: 移除與告知由 `purge_mismatched` 統一處理。
+    pane_mismatch: bool = False
+
+
+def _live_pane_pid(pane_id: str) -> int | None:
+    """目前 pane 的根行程 PID；未指定 `resolve_pid` 時的預設來源（Stop hook 走這裡）。"""
+    return pane_pid_of(pane_id)
 
 
 def flush(
@@ -149,23 +202,39 @@ def flush(
     confirm_timeout: float = 0.25,
     confirm_interval: float = 0.05,
     sleep: Callable[[float], None] = time.sleep,
+    resolve_pid: Callable[[str], int | None] | None = None,
 ) -> FlushResult:
     """嘗試把佇列最前面的訊息送出並驗證；一次呼叫最多處理 `max_attempts` 筆。
 
     `send` 失敗（例外或回傳 False）與驗證逾時都會讓迴圈在該筆停下並保留佇列——
     刻意不嘗試佇列裡更後面的項目，避免跳號造成訊息倒序抵達。
+
+    每一筆在實際送字（含 Codex 貼上）前，都會以 `resolve_pid` 取得 pane 目前的
+    PID 比對入列紀錄；不符或沒有紀錄就停下、不送、不移除（`pane_mismatch=True`）。
     """
+    resolve = resolve_pid or _live_pane_pid
     with _locked(pane_id):
         path = queue_file(pane_id)
         entries = _read_entries(path)
         delivered = 0
+        pane_mismatch = False
+
+        def same_pane() -> bool:
+            nonlocal pane_mismatch
+            pane_mismatch = not _matches_live(entries[0], resolve(pane_id))
+            return not pane_mismatch
+
         try:
             for _ in range(max_attempts):
                 if not entries:
                     break
                 head = entries[0]
+                if not same_pane():
+                    break
                 if head.get("codex"):
-                    if not codex_delivery.deliver(pane_id, head, lambda: _write_entries(path, entries)):
+                    if not codex_delivery.deliver(
+                        pane_id, head, lambda: _write_entries(path, entries), same_pane
+                    ):
                         break
                     entries.pop(0)
                     delivered += 1
@@ -200,7 +269,43 @@ def flush(
             queued_at = entries[0].get("queued_at")
             if isinstance(queued_at, (int, float)):
                 pending_seconds = max(0.0, time.time() - queued_at)
-    return FlushResult(delivered=delivered, remaining=len(entries), pending_seconds=pending_seconds)
+    return FlushResult(
+        delivered=delivered,
+        remaining=len(entries),
+        pending_seconds=pending_seconds,
+        pane_mismatch=pane_mismatch,
+    )
+
+
+def purge_mismatched(pane_id: str, live_pid: int | None) -> int:
+    """移除這個 pane 佇列中與目前 PID 不符（或沒有入列 PID）的訊息，回傳移除筆數。
+
+    這是佇列中唯一會因 PID 不符而移除訊息的地方；daemon 與 listener 都呼叫它，
+    呼叫端再依回傳筆數告知。`live_pid` 讀不到時不移除（無從判斷），回傳 0。
+    移除的訊息內容不會被回傳或記錄。
+    """
+    if live_pid is None:
+        return 0
+    with _locked(pane_id):
+        path = queue_file(pane_id)
+        entries = _read_entries(path)
+        kept = [entry for entry in entries if _matches_live(entry, live_pid)]
+        removed = len(entries) - len(kept)
+        if removed:
+            _write_entries(path, kept)
+    return removed
+
+
+def queued_panes() -> list[str]:
+    """目前有佇列檔的 pane ID 清單（唯讀，不取鎖）。"""
+    root = paths.state_path("bro-queue")
+    if not root.exists():
+        return []
+    return [
+        _pane_id_from_queue_file(entry)
+        for entry in sorted(root.iterdir())
+        if entry.is_file() and entry.suffix == ".jsonl" and _pane_id_from_queue_file(entry) != "unknown"
+    ]
 
 
 @dataclass(frozen=True)
