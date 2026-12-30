@@ -121,6 +121,9 @@ def _minicom_label_from_args(args: str) -> str | None:
 def _run_ps(argv: list[str]) -> str | None:
     """Bounded, decode-safe ``ps``; ``None`` on any failure/timeout.
 
+    Callers pass ``-ww``: without a terminal (e.g. a service) ``ps`` cuts each
+    line at 80 columns, which hides an agent started from a long path.
+
     ``errors="replace"`` stops undecodable process arguments from raising
     ``UnicodeDecodeError`` up through the refresh path; the 1s timeout and the
     OSError/SubprocessError guard keep a slow/absent ``ps`` from blocking or crashing."""
@@ -179,7 +182,7 @@ def _process_maps() -> tuple[dict[str, str], dict[str, str]]:
     Agent detection requires a positive foreground process group matching the
     process's group. Background jobs sharing the tty cannot label an idle shell.
     Existing minicom detection remains independent of foreground job control."""
-    stdout = _run_ps(["ps", "-e", "-o", "tty=,pgid=,tpgid=,args="])
+    stdout = _run_ps(["ps", "-ww", "-e", "-o", "tty=,pgid=,tpgid=,args="])
     if stdout is None:
         return {}, {}
     minicom_by_tty: dict[str, str] = {}
@@ -229,7 +232,7 @@ def _minicom_summary(tty: str) -> str | None:
     ``None`` for an empty tty without spawning ``ps``."""
     if not tty:
         return None
-    stdout = _run_ps(["ps", "-t", _bare_tty(tty), "-o", "args="])
+    stdout = _run_ps(["ps", "-ww", "-t", _bare_tty(tty), "-o", "args="])
     if stdout is None:
         return None
     for line in stdout.splitlines():

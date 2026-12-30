@@ -915,23 +915,23 @@ class Stage1SmokeTest(unittest.TestCase):
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tbash\t/dev/pts/1\n%2\t202\tbash\t/dev/pts/2\n", stderr="")
-            if command == ["ps", "-p", "101", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
                 return subprocess.CompletedProcess(command, 0, stdout="111 bash\n", stderr="")
-            if command == ["ps", "-p", "111", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "111", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "111", "-a"]:
                 raise subprocess.CalledProcessError(1, command, output="", stderr="")
-            if command == ["ps", "-p", "202", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "202", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "202", "-a"]:
                 return subprocess.CompletedProcess(command, 0, stdout="212 python\n", stderr="")
-            if command == ["ps", "-p", "212", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "212", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="python\n", stderr="")
             if command == ["pgrep", "-P", "212", "-a"]:
                 raise subprocess.CalledProcessError(1, command, output="", stderr="")
-            if command[:2] == ["ps", "-e"]:
+            if command[:3] == ["ps", "-ww", "-e"]:
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
@@ -947,17 +947,17 @@ class Stage1SmokeTest(unittest.TestCase):
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude-gemma4\t/dev/pts/1\n%2\t202\tbash\t/dev/pts/2\n", stderr="")
-            if command == ["ps", "-p", "101", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
                 return subprocess.CompletedProcess(command, 0, stdout="111 bash\n", stderr="")
-            if command == ["ps", "-p", "111", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "111", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "111", "-a"]:
                 return subprocess.CompletedProcess(command, 0, stdout="112 claude-gemma4 --project stage1\n", stderr="")
-            if command == ["ps", "-p", "112", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "112", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="claude-gemma4 --project stage1\n", stderr="")
-            if command[:2] == ["ps", "-e"]:
+            if command[:3] == ["ps", "-ww", "-e"]:
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
@@ -973,7 +973,7 @@ class Stage1SmokeTest(unittest.TestCase):
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude.exe\t/dev/pts/1\n", stderr="")
-            if command == ["ps", "-p", "101", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="bash\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
                 return subprocess.CompletedProcess(
@@ -985,16 +985,16 @@ class Stage1SmokeTest(unittest.TestCase):
                     ),
                     stderr="",
                 )
-            if command == ["ps", "-p", "111", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "111", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="python /repo/scripts/claude-gemma4-proxy\n", stderr="")
-            if command == ["ps", "-p", "112", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "112", "-o", "args="]:
                 return subprocess.CompletedProcess(
                     command,
                     0,
                     stdout="/opt/claude/bin/claude.exe --settings /opt/paul_chen/.claude-gemma4/settings.json\n",
                     stderr="",
                 )
-            if command[:2] == ["ps", "-e"]:
+            if command[:3] == ["ps", "-ww", "-e"]:
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
@@ -1010,9 +1010,9 @@ class Stage1SmokeTest(unittest.TestCase):
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude-gemma4\t/dev/pts/1\n", stderr="")
-            if command == ["ps", "-p", "101", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="/repo/scripts/claude-gemma4 --project stage1\n", stderr="")
-            if command[:2] == ["ps", "-e"]:
+            if command[:3] == ["ps", "-ww", "-e"]:
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
@@ -1044,9 +1044,9 @@ class Stage1SmokeTest(unittest.TestCase):
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tpython3\t/dev/pts/1\n", stderr="")
-            if command == ["ps", "-p", "101", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="python3 -m demo.agent\n", stderr="")
-            if command[:2] == ["ps", "-e"]:
+            if command[:3] == ["ps", "-ww", "-e"]:
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 
@@ -1064,11 +1064,11 @@ class Stage1SmokeTest(unittest.TestCase):
         def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
             if command == ["tmux", "list-panes", "-a", "-F", LIST_PANES_FORMAT]:
                 return subprocess.CompletedProcess(command, 0, stdout="%1\t101\tclaude-gemma4\t/dev/pts/1\n", stderr="")
-            if command == ["ps", "-p", "101", "-o", "args="]:
+            if command == ["ps", "-ww", "-p", "101", "-o", "args="]:
                 return subprocess.CompletedProcess(command, 0, stdout="/repo/scripts/claude-gemma4 --project stage1\n", stderr="")
             if command == ["pgrep", "-P", "101", "-a"]:
                 raise subprocess.CalledProcessError(1, command, output="", stderr="")
-            if command[:2] == ["ps", "-e"]:
+            if command[:3] == ["ps", "-ww", "-e"]:
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected command: {command}")
 

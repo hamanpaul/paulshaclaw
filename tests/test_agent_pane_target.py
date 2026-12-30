@@ -26,6 +26,8 @@ from paulshaclaw.core.config import load_config
 from paulshaclaw.core.daemon import PaulShiaBroDaemon
 
 USER_ID = 1001
+# 最後一行避免 bash 以 sleep 取代自己，前景程式才會維持 agent 的名稱。
+AGENT_SCRIPT = "sleep 600\nexit\n"
 
 
 def _write_config(directory: Path) -> Path:
@@ -56,14 +58,20 @@ class IsolatedTmuxTestCase(unittest.TestCase):
         # 名稱決定 pane_current_command；內容是真實的 sleep／head，能收字、能被 Ctrl-C 結束。
         self.claude_bin = self.bin_dir / "claude"
         self.stopper_bin = self.bin_dir / "stopper"
-        shutil.copy2(shutil.which("sleep") or "/usr/bin/sleep", self.claude_bin)
-        shutil.copy2(shutil.which("head") or "/usr/bin/head", self.stopper_bin)
+        self.make_agent(self.claude_bin)
+        self.make_agent(self.stopper_bin)
+        # bash 在目前目錄找不到腳本時會查 PATH，`claude 600` 因此執行這裡的 600。
+        scripts = root / "agent-scripts"
+        scripts.mkdir()
+        (scripts / "600").write_text(AGENT_SCRIPT, encoding="utf-8")
+        (scripts / "until-line").write_text("read -r _\n", encoding="utf-8")
         self.config_path = _write_config(root)
 
         env = {
             "TMUX_TMPDIR": str(root / "tmux"),
             "HOME": str(root / "home"),
             "SHELL": "/bin/sh",
+            "PATH": f"{scripts}{os.pathsep}{os.environ['PATH']}",
             "PSC_AGENTS_ROOT": str(root / "agents"),
             "PSC_AGENT_COMMAND": str(self.claude_bin),
         }
@@ -85,6 +93,13 @@ class IsolatedTmuxTestCase(unittest.TestCase):
             if time.monotonic() > deadline:
                 raise AssertionError("isolated tmux server 未能結束")
             time.sleep(0.05)
+
+    @staticmethod
+    def make_agent(path: Path) -> None:
+        """改名的 bash 充當 agent，讓 pane 的前景程式名稱等於檔名。
+
+        不能複製 sleep、head：新版 Ubuntu 的 coreutils 合成一個執行檔，依檔名決定功能，改名就無法執行。"""
+        shutil.copy2(shutil.which("bash") or "/bin/bash", path)
 
     # ---- tmux helpers -------------------------------------------------------
     def tmux(self, *args: str) -> str:
@@ -267,7 +282,7 @@ class AgentPaneTargetTests(IsolatedTmuxTestCase):
     # ---- 規則 3：/agent stop -------------------------------------------------------
     def test_stop_with_attach_only_stops_the_attached_agent(self) -> None:
         alpha = self.new_pane("main", self.work / "repo-alpha")
-        self.run_agent(alpha, self.stopper_bin, "-n 1")  # 收到一行 exit 後結束，模擬可停止的 agent
+        self.run_agent(alpha, self.stopper_bin, "until-line")  # 收到一行 exit 後結束，模擬可停止的 agent
         beta = self.start_agent_pane("main", self.work / "repo-beta", window=True)
         with mock.patch.dict(os.environ, {"PSC_AGENT_COMMAND": str(self.stopper_bin)}):
             daemon = self.make_daemon()
@@ -293,7 +308,7 @@ class AgentPaneTargetTests(IsolatedTmuxTestCase):
 
     def test_stop_with_single_agent_stops_it(self) -> None:
         pane = self.new_pane("main", self.work / "repo-alpha")
-        self.run_agent(pane, self.stopper_bin, "-n 1")
+        self.run_agent(pane, self.stopper_bin, "until-line")
         env = {"PSC_AGENT_COMMAND": str(self.stopper_bin)}
         with mock.patch.dict(os.environ, env):
             daemon = self.make_daemon()
@@ -394,7 +409,7 @@ class AgentPaneTargetTests(IsolatedTmuxTestCase):
 
     def test_cleanup_codex_queue_never_delivers_to_reused_pane(self) -> None:
         codex_bin = self.bin_dir / "codex"
-        shutil.copy2(shutil.which("sleep") or "/usr/bin/sleep", codex_bin)
+        self.make_agent(codex_bin)
         pane = self.new_pane("main", self.work / "repo-alpha")
         self.run_agent(pane, codex_bin)
         daemon = self.make_daemon()
@@ -416,7 +431,7 @@ class AgentPaneTargetTests(IsolatedTmuxTestCase):
 
     def test_cleanup_codex_queue_delivers_for_valid_attach(self) -> None:
         codex_bin = self.bin_dir / "codex"
-        shutil.copy2(shutil.which("sleep") or "/usr/bin/sleep", codex_bin)
+        self.make_agent(codex_bin)
         pane = self.new_pane("main", self.work / "repo-alpha")
         self.run_agent(pane, codex_bin)
         daemon = self.make_daemon()
@@ -500,14 +515,14 @@ class AgentPaneTargetTests(IsolatedTmuxTestCase):
 class AgentCandidateTests(IsolatedTmuxTestCase):
     """#410 follow-up：候選清單、自動選取、/agent stop/status 與送字前檢查共用同一份 agent 清單。
 
-    Claude 與 Codex 兩者都以複製的 `sleep` 模擬，名稱決定 `pane_current_command`，
+    Claude 與 Codex 兩者都以 `make_agent` 模擬，名稱決定 `pane_current_command`，
     與正式環境相同走 cockpit 前景辨識；配置的啟動指令只會認得其中一個（或都不認得）。
     """
 
     def _codex_pane(self, session: str, cwd: Path, *, window: bool = False) -> str:
         codex_bin = self.bin_dir / "codex"
         if not codex_bin.exists():
-            shutil.copy2(shutil.which("sleep") or "/usr/bin/sleep", codex_bin)
+            self.make_agent(codex_bin)
         pane = self.new_pane(session, cwd, window=window)
         self.run_agent(pane, codex_bin)
         return pane
@@ -526,6 +541,44 @@ class AgentCandidateTests(IsolatedTmuxTestCase):
 
     def _no_pane_pid_is_sent(self, pane: str) -> None:
         self.assertNotIn("stale-", self.capture(pane))
+
+    def test_codex_started_by_node_uses_codex_delivery_and_hides_unknown_pid(self) -> None:
+        node = self.bin_dir / "node"
+        self.make_agent(node)
+        entry = self.bin_dir / "codex"
+        entry.write_text(AGENT_SCRIPT, encoding="utf-8")
+        pane = self.new_pane("main", self.work / "repo-alpha")
+        self.run_agent(pane, node, str(entry))
+        daemon = self.make_daemon()  # 啟動指令不符，只有 cockpit 認得出來
+
+        with mock.patch("paulshaclaw.core.codex_delivery.deliver", return_value=True) as deliver:
+            self.assertEqual(self.route(daemon, "hello"), "…")
+        self.assertIn("hello", deliver.call_args.args[1]["message"])
+        self.assertNotIn("hello", self.capture(pane))
+        status = daemon.handle_command("/agent status")
+        self.assertEqual(status["pane_id"], pane)
+        self.assertNotIn("pid", status)  # 不以 pane 的 shell PID 冒充 agent 的 PID
+
+    def test_queue_of_a_closed_pane_is_removed_and_reported_once(self) -> None:
+        kept = self.start_agent_pane("main", self.work / "repo-alpha")
+        gone = self.start_agent_pane("main", self.work / "repo-beta", window=True)
+        for pane in (kept, gone):
+            bro_queue.enqueue(pane, "stale-secret", pane_pid=self.pane_pid(pane))
+        self.tmux("kill-pane", "-t", gone)
+        daemon = self.make_daemon()
+        notifier, sender = self._notifier(daemon)
+
+        with mock.patch.object(daemon, "_live_pane_pids", return_value=None):
+            notifier.check_and_notify()  # tmux 查詢失敗時無從判斷，全部保留
+        self.assertEqual(sorted(bro_queue.queued_panes()), sorted([kept, gone]))
+        sender.send_message.assert_not_called()
+
+        notifier.check_and_notify()
+        notifier.check_and_notify()
+        self.assertEqual(bro_queue.queued_panes(), [kept])
+        sender.send_message.assert_called_once()
+        self.assertIn("1 則", sender.send_message.call_args.kwargs["text"])
+        self.assertNotIn("stale-secret", sender.send_message.call_args.kwargs["text"])
 
     # ---- 規則 1 / 2：同一份清單，兩個以上且未 attach 時一律不選 ----------------------
     def test_claude_and_codex_coexist_only_claude_matches_launch_command_nothing_is_auto_selected(self) -> None:
@@ -696,7 +749,7 @@ class AgentCandidateTests(IsolatedTmuxTestCase):
     # ---- 規則 0：只有一個時自動使用 ----------------------------------------------
     def test_single_agent_is_auto_stopped_without_attach(self) -> None:
         pane = self.new_pane("main", self.work / "repo-alpha")
-        self.run_agent(pane, self.stopper_bin, "-n 1")
+        self.run_agent(pane, self.stopper_bin, "until-line")
         with mock.patch.dict(os.environ, {"PSC_AGENT_COMMAND": str(self.stopper_bin)}):
             daemon = self.make_daemon()
             result = daemon.handle_command("/agent stop")

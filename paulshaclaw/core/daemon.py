@@ -195,10 +195,10 @@ class PaulShiaBroDaemon:
         command: str,
         tty: str,
         agent_by_tty: Mapping[str, str],
-    ) -> tuple[str, int] | None:
+    ) -> str | None:
         """唯一的 agent 判斷：自動選取、候選清單、/agent stop／status、attach 與送字前檢查都走這裡。
 
-        回傳 (顯示名稱, agent 行程 PID)；不是 agent pane 回傳 None。規則：
+        回傳顯示名稱；不是 agent pane 回傳 None。規則：
         - cockpit 自己的 pane 永不算 agent；
         - idle shell 不算（否則 shell 背景行程的 agent 會讓字打進 shell）；
         - cockpit 前景 agent 辨識認得出來，或 pane 行程樹內有設定的啟動指令。
@@ -209,11 +209,8 @@ class PaulShiaBroDaemon:
             return None
         name = agent_name_for(command, tty, agent_by_tty)
         if name is not None:
-            return name, pane_pid
-        agent_pid = self._find_process_in_tree(pane_pid)
-        if agent_pid is not None:
-            return "agent", agent_pid
-        return None
+            return name
+        return "agent" if self._find_process_in_tree(pane_pid) is not None else None
 
     def _verify_pane(self, pane_id: str, pane_pid: int | None = None) -> str | None:
         """送字前的目標檢查。回傳 None 表示目標仍是同一個 pane 且有 agent 在執行；
@@ -234,6 +231,11 @@ class PaulShiaBroDaemon:
         if self._agent_for_pane(pane_id, current_pid, command, tty, foreground_agents_by_tty()) is None:
             return f"目前沒有 agent 在跑（{command}）"
         return None
+
+    def _is_codex_pane(self, pane_id: str) -> bool:
+        """投遞方式與候選清單用同一套辨識。由 node 等啟動器執行的 Codex 也要走 codex_delivery。"""
+        command = self._pane_current_command(pane_id) or ""
+        return agent_name_for(command, self._pane_tty(pane_id) or "", foreground_agents_by_tty()) == "codex"
 
     def _pane_tty(self, pane_id: str) -> str | None:
         try:
@@ -440,7 +442,7 @@ class PaulShiaBroDaemon:
     def _command_for_pid(self, pid: int) -> str | None:
         try:
             result = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "args="],
+                ["ps", "-ww", "-p", str(pid), "-o", "args="],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -491,8 +493,11 @@ class PaulShiaBroDaemon:
 
         return None
 
-    def _iter_agent_panes(self) -> Iterator[tuple[str, int, int]]:
-        """逐一 yield (pane_id, pane_pid, agent_pid)，與 `_agent_for_pane` 同一份判斷。"""
+    def _iter_agent_panes(self) -> Iterator[tuple[str, int, int | None]]:
+        """逐一 yield (pane_id, pane_pid, agent_pid)，與 `_agent_for_pane` 同一份判斷。
+
+        agent_pid 是符合啟動指令的行程。只由 cockpit 辨識出來的 agent 沒有這個 PID，回傳 None，
+        不以 pane 的根行程代替。"""
         try:
             result = subprocess.run(
                 [
@@ -517,16 +522,14 @@ class PaulShiaBroDaemon:
             except ValueError:
                 continue
 
-            found = self._agent_for_pane(pane_id, pane_pid, command, tty, agent_by_tty)
-            if found is not None:
-                _name, agent_pid = found
-                yield pane_id, pane_pid, agent_pid
+            if self._agent_for_pane(pane_id, pane_pid, command, tty, agent_by_tty) is not None:
+                yield pane_id, pane_pid, self._find_process_in_tree(pane_pid)
 
-    def _detect_agent_panes(self) -> list[tuple[str, int, int]]:
+    def _detect_agent_panes(self) -> list[tuple[str, int, int | None]]:
         """所有 agent pane 的清單：(pane_id, pane_pid, agent_pid)。自動選取、/status、/agent 都用它。"""
         return list(self._iter_agent_panes())
 
-    def _detect_agent_process(self, pane_id: str | None = None) -> tuple[str, int] | None:
+    def _detect_agent_process(self, pane_id: str | None = None) -> tuple[str, int | None] | None:
         """`/agent start` 的「已在跑」檢查，同樣以候選清單為準。
 
         有指定 pane：只看該 pane 是不是候選。沒指定：只有清單恰好一個時才回傳它；
@@ -637,7 +640,7 @@ class PaulShiaBroDaemon:
         pane_id = target
         # gemma4 使用收發 hook，Codex 則明確指定 bro 與來源，避免回覆廣播。
         message = f"[bro:{user_id}] {text}"
-        codex = self._pane_current_command(pane_id) == "codex"
+        codex = self._is_codex_pane(pane_id)
         if codex:
             message = (
                 f"[bro:{user_id}] $bro 請用 TMUX_PANE={pane_id} reply_bridge.py "
@@ -666,15 +669,32 @@ class PaulShiaBroDaemon:
             return f"{notice}已排入佇列，Codex {pane_id} 尚未確認提交。請檢查選單、草稿或 history，勿重送。"
         return f"{notice}已排入佇列，pane 忙碌或尚未確認送達（已等待 {waited} 秒），agent 有空時會自動送出"
 
+    def _live_pane_pids(self) -> dict[str, int] | None:
+        """所有 pane 的根行程 PID；tmux 無法查詢時回傳 None，與「pane 不存在」分開。"""
+        try:
+            result = subprocess.run(
+                ["tmux", "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"],
+                check=True, capture_output=True, text=True,
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            return None
+        rows = (line.split() for line in result.stdout.splitlines())
+        return {row[0]: int(row[1]) for row in rows if len(row) == 2 and row[1].isdigit()}
+
     def purge_stale_queues(self) -> dict[str, int]:
         """listener 每輪呼叫：移除各 pane 佇列中 PID 不符（或沒有紀錄）的訊息，回傳 {pane: 筆數}。
 
         與 `route_to_agent` 共用 `bro_queue.purge_mismatched`；只回傳筆數，不含訊息內容。
         """
         removed: dict[str, int] = {}
-        for pane_id in bro_queue.queued_panes():
+        queued = bro_queue.queued_panes()
+        live = self._live_pane_pids() if queued else None
+        if live is None:
+            return removed  # 沒有佇列，或 tmux 無法查詢而無從判斷 pane 是否還在。
+        for pane_id in queued:
             try:
-                count = bro_queue.purge_mismatched(pane_id, self._pane_pid(pane_id))
+                # 0 表示 pane 已不存在，其中的訊息不可能再送達。
+                count = bro_queue.purge_mismatched(pane_id, live.get(pane_id, 0))
             except Exception as error:  # 單一佇列失敗不應蓋掉其他 pane 已移除的筆數。
                 logging.getLogger(__name__).error("BRO_QUEUE_PURGE_ERROR error=%s", type(error).__name__)
                 continue
@@ -970,7 +990,7 @@ class PaulShiaBroDaemon:
         if attached is None or self._check_attachment() is not None:
             return
         pane = attached.pane_id
-        if bro_queue.queue_file(pane).is_file() and self._pane_current_command(pane) == "codex":
+        if bro_queue.queue_file(pane).is_file() and self._is_codex_pane(pane):
             bro_queue.flush(
                 pane,
                 codex_only=True,

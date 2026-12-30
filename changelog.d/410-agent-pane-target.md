@@ -11,3 +11,5 @@ issue: 410
 - 一般訊息（attach、reply-to、自動偵測）送出前都確認目標仍是同一個 pane 且有 agent 在跑；送出時被擋下的訊息會撤回剛入列的那一筆，不留在佇列。attach 的 Codex 佇列清理同樣先確認 pane PID。agent 結束後 pane 改跑 vim、less 等非 shell 程式時也視為沒有 agent，不送字。reply-to 對應表記錄 pane PID 並遵守 TTL，舊格式仍可讀。
 - `/agent stop` 有 attach 時只停該 pane；沒有 attach 且多個 agent 時不動作。`/status` 的 agent 清單顯示名稱、目錄名稱、pane ID 與位置並標示 attach 對象。
 - `/agent stop` 送出 `exit` 後最多等 3 秒確認結束，agent 正在收尾時不再立刻回報仍在執行。
+- 由 node 等啟動器執行的 Codex 與候選清單採用同一套辨識，訊息同樣走 Codex 專用投遞。關閉的 pane 留下的佇列由 listener 清理並告知筆數，tmux 無法查詢時保留。`/agent status` 不再以 pane 的根行程 PID 代替 agent 的 PID。
+- 沒有終端機的服務執行 `ps` 時，指令會被截成 80 個字而認不出路徑較長的 agent。改為讀取完整指令。

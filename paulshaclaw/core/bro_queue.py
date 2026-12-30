@@ -281,7 +281,8 @@ def purge_mismatched(pane_id: str, live_pid: int | None) -> int:
     """移除這個 pane 佇列中與目前 PID 不符（或沒有入列 PID）的訊息，回傳移除筆數。
 
     這是佇列中唯一會因 PID 不符而移除訊息的地方；daemon 與 listener 都呼叫它，
-    呼叫端再依回傳筆數告知。`live_pid` 讀不到時不移除（無從判斷），回傳 0。
+    呼叫端再依回傳筆數告知。`live_pid` 為 None 表示讀不到、無從判斷，不移除並回傳 0。
+    為 0 表示確定 pane 已不存在，全部移除。
     移除的訊息內容不會被回傳或記錄。
     """
     if live_pid is None:
