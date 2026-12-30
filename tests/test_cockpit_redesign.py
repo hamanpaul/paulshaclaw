@@ -88,8 +88,9 @@ class WorkListRenderingTests(unittest.TestCase):
         items = app._work_list_items(active)
         renderables = app._work_list_renderables(active)
         self.assertEqual(len(items), len(renderables))
-        # 首列為 ACTIVE，且候選列各一
-        self.assertTrue(items[0].startswith("● ACTIVE"))
+        # 首列為綠色 ●（不再有 ACTIVE 字樣），且候選列各一
+        self.assertTrue(items[0].startswith("● main:0 %4 "))
+        self.assertNotIn("ACTIVE", items[0])
         self.assertEqual(len(items), 1 + len(app.state.candidate_section))
 
     def test_set_border_none_subtitle_clears_stale_summary(self) -> None:

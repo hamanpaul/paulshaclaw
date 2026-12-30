@@ -92,10 +92,12 @@ class WorkListView(ListView):
     """WORK 清單：enter 覆寫為直達 app swap action。"""
 
     def _on_list_item__child_clicked(self, event: ListItem._ChildClicked) -> None:
+        # 不呼叫 super()：Textual 依 MRO 會接著執行 ListView 的同名處理函式（設 index、
+        # post 一次 Selected）。這裡若再呼叫 super()，父類處理函式會跑兩次，單擊就送出兩次
+        # Selected 而被當成雙擊。列已不在清單中時，停止冒泡並阻止父類處理函式執行。
         if event.item not in self._nodes:
             event.stop()
-            return
-        super()._on_list_item__child_clicked(event)
+            event.prevent_default()
 
     def action_select_cursor(self) -> None:
         app = getattr(self, "app", None)
@@ -119,10 +121,12 @@ def format_work_pane_subtitle(state: CockpitState) -> str:
     here = state.cockpit_session_name
     if state.cockpit_window_index is not None:
         here = f"{here}:{state.cockpit_window_index}"
+    # 數量與 WORK 清單的列數一致：首列（active pane）加上候選列；降級時仍顯示 ⚠ 提示。
+    row_count = len(state.candidate_section) + (1 if state.active_pane is not None else 0)
     suffix = (
         f"⚠ {state.degraded_reason}"
         if state.degraded_reason
-        else f"{len(state.candidate_section)} panes"
+        else f"{row_count} panes"
     )
     return f"{here} · {suffix}"
 
@@ -552,10 +556,11 @@ class CockpitApp(App[None]):
         確保去閃爍比對（key）與實際上色（Text）永遠一致。"""
         rows: list[list[tuple[str, str]]] = []
         if active is not None:
+            # 首列：綠色 ●（與候選列的 › 同佔兩格），文字起始欄與其他列對齊。
             rows.append(
                 [
                     ("● ", "bold #22C55E"),
-                    (f"ACTIVE  {pane_display_label(active)}", "bold #22C55E"),
+                    (pane_display_label(active), "bold #22C55E"),
                 ]
             )
         selected = self.state.selected_pane
@@ -582,7 +587,7 @@ class CockpitApp(App[None]):
         return [self._text(segs) for segs in self._work_row_segments(active)]
 
     def _work_row_pane_ids(self, active: PaneRecord | None) -> tuple[str, ...]:
-        """與 _work_list_renderables 同順序的 pane_id 投影（ACTIVE 首列）。"""
+        """與 _work_list_renderables 同順序的 pane_id 投影（active pane 為首列）。"""
         ids: list[str] = []
         if active is not None:
             ids.append(active.pane_id)
@@ -598,7 +603,7 @@ class CockpitApp(App[None]):
             return self.screen_stack[0].query_one(selector, expect_type)
 
     def _refresh_widgets(self) -> None:
-        # ACTIVE pane 不再另設狀態條——它就是 WORK 清單首列（綠色 ● ACTIVE）；
+        # ACTIVE pane 不再另設狀態條——它就是 WORK 清單首列（綠色 ●）；
         # 「無 active」的降級訊號改由 WORK 面板副標的琥珀 ⚠ 呈現，不再重複一條 bar。
         active = self.state.active_pane
 
