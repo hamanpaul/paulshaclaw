@@ -7,6 +7,43 @@ and this project adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-31
+
+需要的 Thala 版本：v0.0.2 以上（monitor 協定 3、唯讀 consumer socket，以及 `tables` 與 `table_rows` 查詢），已用 v0.0.5 實測；v0.0.1 連不上。沒有 Thala 也能使用，JOBS 會顯示未設定。
+
+### Added
+- JOBS 面板的未結案 claim 改依 repo 分群（標題列 project 名稱與未結案數），同 repo 內同一 issue 有兩張以上未結案才另成 issue 群；最近結案群展開後同樣分群。單張優先顯示 issue 編號再列分支，不重複群組標題。只有一個 repo 時省略 repo 層，窄面板仍優先保留推導時間。
+- 新增 Thala 的 integration gate，從候選 worktree 檢查 Python 匯入與兩個測試目錄。逐項列出 runner 無法採信的子程序測試，並在收集數不足或排除清單過期時阻止通過。
+
+### Changed
+- 新增 JOBS 回歸測試，確認不同 repo 使用同名分支時，各列只顯示自己的 claim、工作與受阻原因。
+- README 從 473 行縮為約 120 行，只留定位、架構圖、成績、安裝與常用指令；安裝、使用、用量 footer、部署移到 `docs/install.md`、`docs/usage.md`、`docs/cost-footer.md`、`docs/deploy-runbook.md`。
+- README 加入記憶平面 `paulsha-hippo` 的離線重排成績與限制。
+- 架構總覽與依賴圖對齊 Thala M6：Stage 2、3 已移到 hippo，Stage 4、9 已退役；所需的 Thala 版本更正為 v0.0.2 以上。
+- OpenSpec 退役 `manager-control-plane`，JOBS、部署範本與用量規格改為描述現行行為。
+
+### Removed
+- 退役 19 份程式已不在本 repo 的 OpenSpec 規格（記憶規格改以 `paulsha-hippo` 為準，coordinator／deck／persona 規格隨 `paulsha-cortex` 退役），封存 4 個只針對它們的提案，並整理其餘規格，讓 `openspec validate --all --strict` 通過。
+
+### Fixed
+- Telegram 對接 Codex 時保留多行輸入，略過年度回顧選單，以新提交紀錄確認收件，並指定 bro 回覆來源使用者。
+- cockpit 與 footer 的 harness 用量改用觀測時間判斷新舊：Codex 本機來源只讀 session 檔尾端，並以 token_count 紀錄的時間戳取最新一筆（不再以檔案修改時間代表）；Claude sidecar 每個視窗帶 `observed_at`。超過 30 分鐘標為舊值並顯示多久以前，超過 6 小時顯示 `--`，carry_forward 同樣受 6 小時限制。
+- 重置時間已過且之後沒有新觀測時顯示「已重置待更新」，不再推定為 0%；Codex 網路備援依視窗長度分類，只有週額度也能成立。
+- 新增 Thala `runtime_status.subscription_quotas` 作為 Claude、Codex、agy 週額度的另一來源（已用 = 100 − `weekly_remaining_pct`），與本機來源比較觀測時間後採較新者；Thala 不可用或欄位缺漏時不影響其他來源。
+- 移除以 `tokens // 10000` 換算百分比的估算；`python -m paulshaclaw.cost` 在 Claude sidecar 不存在時說明原因與設定方式。
+- WORK 清單單擊不再被當成雙擊而直接換 pane：點擊只移動游標，0.4 秒內雙擊同一列才切換；點到已移除的列不再冒泡。首列（active pane）移除 ACTIVE 字樣、改以綠色 ● 標示並與其他列對齊，底部 panes 數量包含首列。
+- 切換 pane 後 Telegram 訊息不再送到別的 agent：`/agent attach` 對象持久化（記 pane ID 與 pane PID）並於重啟後沿用；attach 失效（pane 消失、退回 shell、pane ID 被重用）時不送、不排隊並請使用者重選，不改送其他 agent。
+- agent 清單統一：符合啟動指令的 pane 與 cockpit 前景 agent 辨識認得出來的 pane（Claude、Codex 等）取聯集、依 pane 去重，排除 cockpit 自己的 pane。自動選取、`/agent stop`、`/agent status`、`/status` 清單與送字前檢查共用這一份清單。沒有 attach 且清單有兩個以上時一律不自動選，回覆候選清單與 `/agent attach %N`，訊息不送出也不排隊；只有一個時自動使用。
+- `/agent start`、`startf` 成功後，該 pane 視為已 attach 並保存；指定的 pane 已在跑 agent 時（回報 `already_running`）同樣 attach 並保存。之後其他 agent 存在時一般訊息仍送往該 pane，重啟後相同。`/agent start` 不帶 pane 時，清單有多個 agent 不替使用者選。
+- 啟動寬限：剛送出啟動指令時 agent 可能尚未出現（pane 仍是 shell）。此時 attach 不因「沒有 agent」被標記失效，有 60 秒寬限；寬限內一般訊息與 `/agent stop` 暫不動作（不送字、不送 `exit`），agent 就緒後照常送往該 pane。寬限期過仍沒有 agent 才標示失效、需重選。
+- 佇列每筆訊息記錄入列時的 pane PID。一般送出、Codex 投遞、閒置補送與 agent 的 Stop hook 在實際送字前比對目前 PID，不符（pane ID 被重用）或沒有紀錄（舊格式）的訊息一律不送。Stop hook 遇到這類訊息只停下、不移除；移除由 daemon 與 listener 共用同一個函式執行，listener 每輪告知一次移除筆數，告知不含訊息內容。
+- 一般訊息（attach、reply-to、自動偵測）送出前都確認目標仍是同一個 pane 且有 agent 在跑；送出時被擋下的訊息會撤回剛入列的那一筆，不留在佇列。attach 的 Codex 佇列清理同樣先確認 pane PID。agent 結束後 pane 改跑 vim、less 等非 shell 程式時也視為沒有 agent，不送字。reply-to 對應表記錄 pane PID 並遵守 TTL，舊格式仍可讀。
+- `/agent stop` 有 attach 時只停該 pane；沒有 attach 且多個 agent 時不動作。`/status` 的 agent 清單顯示名稱、目錄名稱、pane ID 與位置並標示 attach 對象。
+- `/agent stop` 送出 `exit` 後最多等 3 秒確認結束，agent 正在收尾時不再立刻回報仍在執行。
+- 由 node 等啟動器執行的 Codex 與候選清單採用同一套辨識，訊息同樣走 Codex 專用投遞。關閉的 pane 留下的佇列由 listener 清理並告知筆數，tmux 無法查詢時保留。`/agent status` 不再以 pane 的根行程 PID 代替 agent 的 PID。
+- 沒有終端機的服務執行 `ps` 時，指令會被截成 80 個字而認不出路徑較長的 agent。改為讀取完整指令。
+- start lock 所在目錄不存在或無權限時（例如 WSL 開機未完成、`/run/user/<uid>` 尚未建立），`paulshaclaw`／`psc` 與 `scripts/start.sh` 不再誤報「start lock 被持有但 metadata 無法解讀」，改為說明真正原因；仍 fail-closed，且不會先停掉既有的操作面 units。`paulshaclaw status` 此時的 `held` 為 `null` 並附 `error`。
+
 ## [0.5.0] - 2026-12-24
 
 需要的 Thala 版本：
