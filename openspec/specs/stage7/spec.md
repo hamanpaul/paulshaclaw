@@ -3,7 +3,9 @@
 ## Purpose
 
 Stage 7 SHALL 建立三分部署 baseline，將部署物拆成 `core`、`state`、`secret` 三個 plane，並以最小可驗證流程提供 `install` / `upgrade` / `uninstall` 命令骨架、template rename 規則、state/secret 權限檢查、secret install 互動步驟，以及 rollback 檢查點與還原策略。
+
 ## Requirements
+
 ### Requirement: 三分部署命令骨架
 
 Stage 7 MUST 提供 `install`、`upgrade`、`uninstall` 三個命令骨架。每個命令 MUST 產生可檢查的部署 plan，至少包含：`command`、`instance_name`、`root_dir`、`templates`、`steps`、`rollback_checkpoints`、`rollback_actions`。  
@@ -114,35 +116,6 @@ Stage 7 SHALL ensure local startup can apply the Stage 8 cost footer to the curr
 - **THEN** it MUST use session-local tmux settings rather than global `tmux set-option -g`
 - **THEN** it MUST NOT write to `~/.tmux.conf`
 
-### Requirement: Manager systemd 範本納入三分部署 catalog
-
-Stage 7 三分部署 template 清單 MUST 涵蓋 manager 常駐單元：`core/systemd/__INSTANCE__-manager.service.tmpl`、`core/systemd/__INSTANCE__-manager.timer.tmpl`、`core/runtime/__INSTANCE__-manager.env.tmpl`（含 `PSC_MANAGER_EXECUTOR`/`PSC_MANAGER_INTERVAL_SECONDS`）。
-
-#### Scenario: manager service 範本的內容
-
-- **WHEN** 操作者檢視 `core/systemd/__INSTANCE__-manager.service.tmpl`
-- **THEN** 該範本 MUST 符合（`Type=oneshot`；以 `Environment=PSC_MANAGER_SPECS_DIR=%h/...`（unit 內 specifier 展開）提供 specs 路徑，以 EnvironmentFile 提供 `PSC_MANAGER_EXECUTOR`；ExecStart 以 `python3 -m paulshaclaw.coordinator tick --require-idle --specs-dir ${PSC_MANAGER_SPECS_DIR} --executor ${PSC_MANAGER_EXECUTOR}` 展開）
-
-#### Scenario: manager timer 範本的內容
-
-- **WHEN** 操作者檢視 `core/systemd/__INSTANCE__-manager.timer.tmpl`
-- **THEN** 該範本 MUST 符合（含 `OnBootSec` 與 `OnUnitActiveSec`、`Unit=` 指回 service、`[Install] WantedBy=timers.target`）
-
-#### Scenario: manager 範本的 rename 規則與獨立啟停
-
-- **WHEN** 安裝器展開三個 manager 範本
-- **THEN** 三者 MUST 沿用 `__INSTANCE__` 取代 + 移除 `.tmpl` 的 rename 規則，目標檔名 MUST 為 `<instance>-manager.service` / `<instance>-manager.timer` / `<instance>-manager.env`，使 manager 可獨立 enable/restart 而不影響 core/telegram service。
-
-#### Scenario: catalog 涵蓋 manager service/timer/env 且 rename 正確
-
-- **WHEN** 操作者列出 `install` plan 的 template 資產
-- **THEN** assets MUST 含上述三個 manager 範本 relpath，且各自 `target_path` MUST 以 `<instance>-manager.service` / `.timer` / `-manager.env` 結尾
-
-#### Scenario: manager service 為 oneshot 且 ExecStart 走 coordinator tick
-
-- **WHEN** 讀取 `__INSTANCE__-manager.service.tmpl` 範本內容
-- **THEN** MUST 含 `Type=oneshot` 與 `ExecStart=` 引用 `-m paulshaclaw.coordinator tick`，timer 範本 MUST 含 `OnUnitActiveSec` 與 `WantedBy=timers.target`
-
 ### Requirement: dream 常駐部署移交 paulsha-hippo installer
 拆包後 dream 常駐（service/timer 或 supervisor 模式）之安裝與生命週期 MUST 由 `hippo install service` 擁有：systemd user session 可用時產 `paulsha-hippo-dream.service/.timer` user units；不可用時指引 `hippo dream supervise` 前景模式。主 repo deploy planner MUST NOT 再產出 dream 相關 unit。
 
@@ -156,4 +129,3 @@ Stage 7 三分部署 template 清單 MUST 涵蓋 manager 常駐單元：`core/sy
 #### Scenario: hippo 未安裝時安全跳過
 - **WHEN** 主機未安裝 paulsha-hippo 且執行 start.sh
 - **THEN** dream 段 MUST 輸出警告後跳過，其餘常駐啟動流程 MUST 不受影響
-

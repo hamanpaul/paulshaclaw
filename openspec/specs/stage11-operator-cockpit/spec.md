@@ -2,7 +2,9 @@
 
 ## Purpose
 Stage 11 operator cockpit: multi-session tmux pane listing, cockpit-session active-slot selection, Enter-to-swap across sessions, and hotkey help.
+
 ## Requirements
+
 ### Requirement: Cockpit lists panes from all local tmux sessions
 The Stage 11 cockpit SHALL enumerate panes from every local tmux session visible to the tmux server. Each pane record MUST include the pane ID, session name, window index, title, command, geometry, and active flag. The cockpit MUST NOT capture pane preview content: a periodic refresh tick SHALL consist of a single `list-panes` invocation plus one bounded `ps` scan shared by minicom and foreground-agent detection across all panes.
 
@@ -191,11 +193,11 @@ The Stage 11 cockpit SHALL maintain a single in-memory displacement record `(occ
 - **THEN** the cockpit MUST drop the record without notification and perform the main swap directly
 
 ### Requirement: JOBS panel is collapsible
-The Stage 11 cockpit SHALL bind `j` to toggle the JOBS panel between expanded（default）and collapsed. Collapsed height MUST be at most 3 rows and the border title MUST show `JOBS ▸ N slices` with `N` refreshed on every refresh tick. The toggle MUST be inert while a modal is open. The collapsed state SHALL be in-memory only and reset on restart.
+The Stage 11 cockpit SHALL bind `j` to toggle the JOBS panel between expanded（default）and collapsed. Collapsed height MUST be at most 3 rows and the border title MUST start with `JOBS ▸` followed by the same summary as the expanded title, refreshed on every refresh tick. The toggle MUST be inert while a modal is open. The collapsed state SHALL be in-memory only and reset on restart.
 
 #### Scenario: Toggle collapses and expands
 - **WHEN** the operator presses `j` with the JOBS panel expanded
-- **THEN** the JOBS panel MUST collapse to at most 3 rows showing `JOBS ▸ N slices`
+- **THEN** the JOBS panel MUST collapse to at most 3 rows with a border title such as `JOBS ▸ · 3 open`
 - **WHEN** the operator presses `j` again
 - **THEN** the JOBS panel MUST expand to auto height capped at 12 rows
 
@@ -203,93 +205,36 @@ The Stage 11 cockpit SHALL bind `j` to toggle the JOBS panel between expanded（
 - **WHEN** the help modal is open and the operator presses `j`
 - **THEN** the JOBS panel state MUST NOT change
 
-### Requirement: JOBS panel ingests workflow-run status without losing legacy slice compatibility
-The Stage 11 cockpit SHALL ingest JOBS data from both legacy slice-style manager status entries and the
-workflow-run status plane. When a manager entry lacks `slice_id`, `id`, `name`, or `title` but carries
-`work_id` or `run_id`, the cockpit MUST still surface the row. For workflow-run rows the cockpit MUST
-preserve `repo`, `current_phase`, `run_id`, and the human-readable `blocking_reason.detail` when present.
+### Requirement: JOBS panel shows Thala claims
+The Stage 11 cockpit SHALL build the JOBS panel from Thala's read-only consumer socket, with one node per claim and its jobs as child rows. Polling MUST run outside the UI thread with an interval of at least 30 seconds. The cockpit MUST NOT write to Thala: `m` opens the read-only Thala browser and `t` only shows the disabled message.
 
-#### Scenario: Legacy and unclaimed entries stay supported
-- **WHEN** manager status contains legacy `slice` entries or lacks `not_claimable`
-- **THEN** The cockpit SHALL continue to accept legacy `slice` entries unchanged. `status.not_claimable` entries MUST surface as a synthetic `未認領` phase, and a missing `not_claimable` key MUST be treated as an empty list.
+#### Scenario: Open count comes from Thala
+- **WHEN** Thala reports 5 open claims while the reply lists only one claim
+- **THEN** the border title MUST be `JOBS · 5 open`
 
-#### Scenario: workflow-run rows without legacy identifiers are still shown
-- **WHEN** manager status `in_flight` or `attention` contains `workflow_run` entries with `work_id`,
-  `current_phase`, `run_id`, and `blocking_reason`, but without `slice_id`, `id`, `name`, or `title`
-- **THEN** the JOBS panel MUST render those entries instead of dropping them
-- **AND** the rendered reason MUST prefer `blocking_reason.detail` over machine `reason` when both are present
+#### Scenario: Job rows identify the work and the model
+- **WHEN** the operator expands a claim that has a running job
+- **THEN** the job row MUST show its stage, persona, and agent model, and MUST show `--` for a value Thala did not provide
 
-#### Scenario: not_claimable rows become an unclaimed phase
-- **WHEN** manager status includes `not_claimable` items with `work_id` and `next_step_hint`
-- **THEN** the JOBS panel MUST render them as phase `未認領`
-- **AND** absence of the `not_claimable` key MUST NOT fail rendering
+#### Scenario: Marks do not hide each other
+- **WHEN** a claim is awaiting an answer and also has a running job
+- **THEN** the claim MUST carry both marks
 
-### Requirement: JOBS panel groups work on project, stage, and agent axes
-The Stage 11 cockpit SHALL provide three JOBS grouping axes: `project`, `stage`, and `agent`. Pressing `g`
-MUST cycle them in the order `project → stage → agent → project`, and the JOBS border subtitle MUST show
-`[by <axis>]` for the active axis. The project axis SHALL group by repo, the stage axis by `current_phase`,
-and the agent axis by the derived persona mapping (`claim` / `ship` → manager, `define` / `plan` → planner,
-`build` → builder, `verify` / `review` → reviewer).
+#### Scenario: Thala is unavailable
+- **WHEN** the socket is not configured, the protocol is incompatible, or a query fails
+- **THEN** the panel MUST show a single message with the matching state and the cockpit MUST keep running
 
-#### Scenario: Sorting and expansion state across axes
-- **WHEN** the JOBS panel renders groups on any axis
-- **THEN** Group sorting MUST surface human-actionable or in-flight work before `claim` backlog, `recent_done`, and `未認領` rows. Expansion state MUST be preserved per axis within the running cockpit session.
+### Requirement: JOBS panel groups claims by repo and issue
+Open claims SHALL be grouped by repo, and the repo layer MUST be omitted when only one repo is present. Within a repo, claims of the same issue SHALL form an issue group only when at least two of them are open. Groups MUST be ordered by their highest-priority claim. Recently closed claims MUST be collected in one group that is collapsed by default and uses the same repo and issue layers.
 
-#### Scenario: operator cycles axes without losing per-axis expansion
-- **WHEN** the operator presses `g` three times while the JOBS panel is open
-- **THEN** the cockpit MUST cycle the subtitle through `[by stage]`, `[by agent]`, and back to `[by project]`
-- **AND** groups expanded on one axis MUST still be expanded when the operator returns to that axis
+#### Scenario: Same project name from different owners
+- **WHEN** two repos share a project name but have different owners
+- **THEN** their group titles MUST use the full `owner/name`
 
-#### Scenario: claim backlog stays below active pipeline work
-- **WHEN** the JOBS data contains in-flight rows, `claim` rows, `recent_done` rows, and `未認領` rows
-- **THEN** groups containing human-actionable or in-line pipeline work MUST sort before claim backlog
-- **AND** `recent_done` groups MUST sort below active pipeline work
-- **AND** `未認領` groups MUST sort last
+#### Scenario: Single claim keeps its issue number
+- **WHEN** an issue has only one open claim in a repo
+- **THEN** the claim MUST be listed directly under the repo and its row MUST show `#<issue>`
 
-#### Scenario: project axis keeps recent_done rows inside their repo group
-- **WHEN** workflow-run rows and legacy `recent_done` rows from the same repo appear together on the project axis
-- **THEN** the cockpit MUST keep those `recent_done` rows inside the repo group instead of splitting them into
-  standalone `wf-*` groups
-
-### Requirement: JOBS rows show semantic counts and safe detail lines
-The Stage 11 cockpit SHALL render the JOBS border title as `JOBS · N 件` with non-zero suffix counts for
-`在管線`, `待認領`, and `不可認領`. JOBS tree rows that carry actionable detail MUST keep that detail in child
-rows, but those detail rows MUST be collapsed by default to preserve the 12-line viewport. Workflow-run detail
-rows MUST show the available `next_actions` and `run_id` instead of emitting a `cortex slice-action` command
-that lacks fail-closed parameters.
-
-#### Scenario: Claim row awaiting dispatch
-- **WHEN** a `claim` row has not been dispatched
-- **THEN** A `claim` row awaiting dispatch MUST state `尚未派工`.
-
-#### Scenario: workflow-run detail avoids invalid slice-action commands
-- **WHEN** a `workflow_run` row is `needs_human` and carries `next_actions=["retry-build","abandon"]` plus
-  `run_id="run-xyz"`
-- **THEN** its detail row MUST include `retry-build|abandon` and `run-xyz`
-- **AND** the detail row MUST NOT render a `cortex slice-action` command
-
-#### Scenario: needs-human detail rows start collapsed
-- **WHEN** a group or row with actionable detail is mounted in the JOBS tree
-- **THEN** the detail child MUST exist
-- **AND** that detail child MUST be collapsed until the operator expands it
-
-#### Scenario: claim rows identify undispatched work
-- **WHEN** a `claim` row requires human attention before a run exists
-- **THEN** its detail MUST state `尚未派工`
-- **AND** the cockpit MUST NOT render a workflow action command for that row
-
-### Requirement: Missing authority remains unknown in job projections
-The cockpit SHALL preserve supplied submitted, running, blocked, failed and completed states.
-Absent, blank, null or non-text state fields MUST render as unknown rather than infer running
-from in_flight/slices membership or success from recent_done membership. Recent failures MUST
-remain distinguishable from successful completions. An archived lifecycle marker MUST remain
-visible alongside its independent gate outcome; recent_done history MUST NOT count as live work.
-
-#### Scenario: Missing state is not promoted to execution or completion
-- **WHEN** an in_flight, workflow_run, slices or recent_done item has no usable state
-- **THEN** its state and visible status SHALL remain unknown with neutral styling
-
-#### Scenario: Archived failed work remains historical failure
-- **WHEN** a recent_done item carries a failed gate outcome or archived run_status
-- **THEN** the projection SHALL preserve failure or archived respectively, retaining both when supplied
-- **AND** it SHALL exclude that historical row from the active job count
+#### Scenario: Closed claims stay out of the way
+- **WHEN** Thala returns both open and closed claims
+- **THEN** closed claims MUST appear after all open groups inside the collapsed group
