@@ -1,3 +1,5 @@
+> 2026-12-31 封存：已實作的部分改寫後併入 `stage7`，其餘不再進行，原 delta 未套用。原因見 `close-stale-proposals`。
+
 ## Why
 
 四常駐（bot/manager/dream/cost）全掛 start.sh 前景 supervisor：無開機自起、start.sh 死＝全滅（#126）。systemd 實測可用（PID1=systemd、user 層 running），owner 裁決全 systemd --user 化；套件內 deploy 平面已有 systemd/env/secret 模板家族，本件為延伸非新造。

@@ -1,3 +1,5 @@
+> 2026-12-31 封存：hook 安裝已由 `paulsha-hippo` 接手，未完成的項目不再於此處理，delta 未套用。原因見 `close-stale-proposals`。
+
 ## Why
 
 hooks 部署為複製非 symlink——改 repo 檔後不重跑 install 即漂移（多次踩坑）；hook 內 abspath 寫法不一（#128）。拆包後 install story 依賴此件（站穩閘 G5）。

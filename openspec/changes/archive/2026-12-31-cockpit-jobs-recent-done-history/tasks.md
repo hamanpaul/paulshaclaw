@@ -1,3 +1,5 @@
+> 2026-12-31 封存：#369 已完成並關閉，對應程式已於 #395 隨 cortex 版 JOBS 移除。原因見 `close-stale-proposals`。
+
 ## 1. cockpit-jobs-recent-done-history
 
 - [x] T1 (RED): Add fixture status data reproducing `recent_done` jobs and write a failing test asserting exclusion from active counts / collapsed UI state, confirming current behavior fails before implementation.
