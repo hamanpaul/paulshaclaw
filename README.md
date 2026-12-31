@@ -61,7 +61,7 @@ flowchart LR
 
 ## Install
 
-需要 Linux 或 WSL、`tmux`、`python3`、`pipx` 與 `git`（安裝時要用 git 取得 hippo）。
+需要 Linux 或 WSL、`python3`、`git`（安裝時要用它取得 hippo）與 `pipx`；要用 cockpit 再加上 `tmux`。不用 pipx 的話，改裝 `python3-venv` 並依[安裝 §A](docs/install.md) 建 venv。
 
 ```bash
 # 從 https://github.com/hamanpaul/paulshaclaw/releases 下載 wheel 與 checksums-sha256.txt
@@ -70,7 +70,7 @@ pipx install paulshaclaw-X.Y.Z-py3-none-any.whl
 paulshaclaw --version
 ```
 
-開發安裝：
+開發安裝（需要 `python3-venv`）：
 
 ```bash
 git clone https://github.com/hamanpaul/paulshaclaw && cd paulshaclaw
