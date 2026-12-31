@@ -1,5 +1,7 @@
 # cortex-extraction 最終 code review
 
+> **歷史文件**：2026-07-08 抽出 `paulsha-cortex` 時的審查紀錄。該治理平面已於 Thala M6 退役，本 repo 不再依賴它；下列 `psc coordinator`／`deck`／`monitor` 指令現在只印退役訊息。
+
 日期：2026-07-08
 
 ## 範圍

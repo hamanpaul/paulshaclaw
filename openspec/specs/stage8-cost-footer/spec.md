@@ -3,7 +3,9 @@
 ## Purpose
 
 Stage 8 SHALL provide local cost visibility for Codex, Claude Code, and GitHub Copilot through a provider-neutral snapshot CLI and a non-blocking tmux footer. The capability MUST keep provider credentials out of output, preserve degraded behavior when sources are unavailable, and keep Copilot account handling configuration-driven.
+
 ## Requirements
+
 ### Requirement: Stage 8 cost snapshot CLI
 
 Stage 8 SHALL provide a cost snapshot CLI invocable as `python -m paulshaclaw.cost --once`. The CLI MUST emit a single JSON object containing generation time, configured timezone, cache status, and provider entries for Codex (`cdx`), Claude Code (`cc`), and GitHub Copilot (`cpt`). The CLI MUST NOT print secrets or credential file contents.
@@ -35,31 +37,6 @@ Stage 8 SHALL provide a tmux footer status command invocable as `python -m pauls
 
 - **WHEN** a provider is rendered from stale cache
 - **THEN** the footer MUST append `~` to that provider abbreviation, such as `cdx~`
-
-### Requirement: Provider windows and reset displays
-
-Stage 8 SHALL render Codex and Claude Code 5-hour and weekly quota windows when trusted provider data exists. The 5-hour reset display MUST use the configured timezone and `HH:MM` format. The weekly reset display MUST use a relative format such as `3d`. If trusted data is unavailable but local token or session fallback data exists, Stage 8 MAY render an estimated value only with `source_status=estimated` and the estimated footer marker.
-
-#### Scenario: No trusted or estimated data
-
-- **WHEN** the footer renders a quota window
-- **THEN** If neither trusted nor estimated data is available, the field MUST render as `--`.
-
-#### Scenario: Five-hour reset uses configured timezone
-
-- **WHEN** the configured timezone is `Asia/Taipei` and a provider reset timestamp converts to `15:21`
-- **THEN** the footer MUST render the 5-hour window as `5h:<used>%(15:21)`
-
-#### Scenario: Unknown quota window is not estimated
-
-- **WHEN** Codex or Claude Code does not provide trusted 5-hour or weekly quota data
-- **AND** no local token or session fallback is available
-- **THEN** the corresponding footer field MUST render `--`
-
-#### Scenario: Local fallback is marked estimated
-
-- **WHEN** Codex or Claude Code uses local token or session data because trusted quota data is unavailable
-- **THEN** the corresponding provider MUST render with the estimated `?` marker
 
 ### Requirement: Config-driven Copilot accounts
 
@@ -145,7 +122,7 @@ Stage 8 SHALL apply tmux style coloring by usage threshold. Usage below 70 perce
 - **THEN** the footer MUST render that provider's estimated values using the estimated style instead of low-risk, warning, or critical styles
 
 ### Requirement: Claude Code quota source priority
-Stage 8 SHALL collect Claude Code (`cc`) quota windows from a configured Claude Code statusline sidecar before using any local fallback. The collector MUST map Claude Code `five_hour` rate limit data to the `five_hour` footer window and `seven_day` rate limit data to the `weekly` footer window. The collector MUST NOT include local gemma4, vLLM, or OpenAI-compatible local model usage in Claude Code quota output.
+Stage 8 SHALL collect Claude Code (`cc`) quota windows from a configured Claude Code statusline sidecar and MUST NOT estimate them from local transcripts. The collector MUST map Claude Code `five_hour` rate limit data to the `five_hour` footer window and `seven_day` rate limit data to the `weekly` footer window. The collector MUST NOT include local gemma4, vLLM, or OpenAI-compatible local model usage in Claude Code quota output.
 
 #### Scenario: Claude sidecar provides trusted windows
 - **WHEN** a Claude Code statusline sidecar contains 5-hour and 7-day `rate_limits` with used percentages and reset timestamps
@@ -157,7 +134,7 @@ Stage 8 SHALL collect Claude Code (`cc`) quota windows from a configured Claude 
 - **THEN** Stage 8 MUST NOT count those records as Claude Code (`cc`) quota usage
 
 ### Requirement: Codex quota source priority
-Stage 8 SHALL collect Codex (`cdx`) quota windows from the Codex CLI ChatGPT quota source when available. The collector MUST map the primary quota window to `five_hour` and the secondary quota window to `weekly`. If authentication, endpoint access, or response schema validation fails, the collector MUST degrade without interrupting snapshot or footer output.
+Stage 8 SHALL collect Codex (`cdx`) quota windows from the `token_count` records at the tail of recent local session files first, taking the newest record by its own timestamp, and SHALL query the Codex CLI ChatGPT quota source only when no usable local reading exists. Windows MUST be classified by their length, not by their position. If authentication, endpoint access, or response schema validation fails, the collector MUST degrade without interrupting snapshot or footer output.
 
 #### Scenario: Codex endpoint provides trusted windows
 - **WHEN** the Codex quota source returns primary and secondary windows with used percentages and reset timestamps
@@ -167,15 +144,23 @@ Stage 8 SHALL collect Codex (`cdx`) quota windows from the Codex CLI ChatGPT quo
 #### Scenario: Codex trusted source fails safely
 - **WHEN** Codex auth is missing, expired, inaccessible, or the quota response is malformed
 - **THEN** Stage 8 MUST continue building the snapshot
-- **THEN** the `cdx` provider MUST fall back to estimated local data if available, otherwise `unknown`
+- **THEN** the `cdx` provider MUST be `unknown` when no other source has a reading, and MUST NOT be estimated from token counts
+
+#### Scenario: Newest record wins over newest file
+- **WHEN** an older session file holds a `token_count` record with a later timestamp than the most recently modified file
+- **THEN** the collector MUST use the record with the later timestamp
+
+#### Scenario: Weekly-only reading is accepted
+- **WHEN** a reading has only the weekly window
+- **THEN** the collector MUST populate `windows.weekly` and leave the 5-hour field as `--`
 
 ### Requirement: Estimated fallback display
-Stage 8 SHALL allow local token or session data to be displayed only as estimated fallback when trusted provider data is unavailable. Estimated provider output MUST be visually distinct from fresh and stale trusted output by appending `?` to the provider abbreviation and using the estimated tmux style.
+Stage 8 SHALL allow locally observed usage counts of Copilot and agy to be displayed only as estimated fallback when trusted provider data is unavailable. Codex and Claude Code have no estimated fallback. Estimated provider output MUST be visually distinct from fresh and stale trusted output by appending `?` to the provider abbreviation and using the estimated tmux style.
 
 #### Scenario: Estimated provider is visibly marked
-- **WHEN** a provider value is derived from local token or session data because the trusted source is unavailable
+- **WHEN** a provider value is derived from locally observed Copilot or agy usage because the trusted source is unavailable
 - **THEN** the provider `source_status` MUST be `estimated`
-- **THEN** the footer MUST append `?` to the provider abbreviation, such as `cc?` or `cdx?`
+- **THEN** the footer MUST append `?` to the provider abbreviation, such as `cpt?` or `agy?`
 - **THEN** the estimated value MUST use the configured estimated style instead of the normal low/warning/critical quota style
 
 #### Scenario: Trusted refresh replaces estimated data
@@ -239,7 +224,6 @@ footer 與 cockpit SHALL 僅顯示設定中第一個 enabled Copilot 帳號的�
 - **WHEN** the first enabled account retains its previous 80% as stale
 - **THEN** the footer SHALL render `cpt~ 80%` and cockpit SHALL render `cpt~: 80%`
 
-
 ### Requirement: Cockpit cost values remain visible across pane widths
 
 Cockpit SHALL retain the full formatted cost text and wrap it to the banner content width. Border and padding SHALL be excluded from the available width. Resizing SHALL preserve every enabled provider's usage and reset values; formatting SHALL NOT truncate data before layout.
@@ -249,3 +233,49 @@ Cockpit SHALL retain the full formatted cost text and wrap it to the banner cont
 - **WHEN** the cockpit is rendered at 68 or 50 columns, or resized between narrow and wide panes
 - **THEN** all four providers' usage and reset values SHALL remain visible on wrapped lines
 - **THEN** cpt SHALL retain its compact primary-account value without an account label
+
+### Requirement: Observation time decides freshness
+Every quota window SHALL carry the time it was observed. A reading older than 30 minutes MUST be marked as old and show its age. A reading older than 6 hours, or without an observation time, MUST render as `--`. Values carried forward from a previous snapshot MUST follow the same limits.
+
+#### Scenario: Thirty-minute boundary
+- **WHEN** a weekly reading of 42% was observed 31 minutes ago
+- **THEN** the footer MUST show `wk:42%` with the age `31m前`
+
+#### Scenario: Six-hour boundary
+- **WHEN** a reading is more than 6 hours old
+- **THEN** the field MUST render as `--`
+
+#### Scenario: Window was reset without a new observation
+- **WHEN** the reset time has passed and no newer observation exists
+- **THEN** the field MUST render `已重置待更新` and MUST NOT show `0%` or the previous percentage
+
+### Requirement: Thala weekly quota is an additional source
+Stage 8 SHALL read `runtime_status.subscription_quotas` through Thala's read-only consumer socket as an additional weekly source for Claude Code, Codex, and agy, converting `weekly_remaining_pct` to the used share. The newer observation MUST win between Thala and the local source. The query MUST have an overall deadline, and a missing, slow, or malformed reply MUST NOT affect other sources.
+
+#### Scenario: Newer observation wins
+- **WHEN** the local weekly reading is one hour old and Thala observed 50% used five minutes ago
+- **THEN** the weekly window MUST show 50% while the 5-hour window keeps the local reading
+
+#### Scenario: Thala is unavailable
+- **WHEN** the consumer socket cannot be reached
+- **THEN** the snapshot MUST still be built from the local sources without raising
+
+### Requirement: Quota windows show used share and reset time
+
+Stage 8 SHALL render Codex and Claude Code 5-hour and weekly quota windows when trusted provider data exists. The 5-hour reset display MUST use the configured timezone and `HH:MM` format. The weekly reset display MUST use a relative format such as `3d`. Every percentage MUST be the used share of the window. Stage 8 MUST NOT convert local token counts into a percentage.
+
+#### Scenario: No trusted data
+
+- **WHEN** the footer renders a quota window
+- **THEN** If no trusted data is available, the field MUST render as `--`.
+
+#### Scenario: Five-hour reset uses configured timezone
+
+- **WHEN** the configured timezone is `Asia/Taipei` and a provider reset timestamp converts to `15:21`
+- **THEN** the footer MUST render the 5-hour window as `5h:<used>%(15:21)`
+
+#### Scenario: Unknown quota window is not estimated
+
+- **WHEN** Codex or Claude Code does not provide trusted 5-hour or weekly quota data
+- **AND** only local token counts are available
+- **THEN** the corresponding footer field MUST render `--`
