@@ -37,7 +37,7 @@ class ParseTests(unittest.TestCase):
 
 
 class ComputeTests(unittest.TestCase):
-    MEMINFO = ("MemTotal: 10000 kB\nMemFree: 4000 kB\nBuffers: 500 kB\nCached: 1000 kB\n"
+    MEMINFO = ("MemTotal: 10000 kB\nMemFree: 4000 kB\nMemAvailable: 5500 kB\nBuffers: 500 kB\nCached: 1000 kB\n"
                "SReclaimable: 200 kB\nShmem: 100 kB\nSwapTotal: 8000 kB\nSwapFree: 6000 kB\n"
                "SwapCached: 500 kB\n")
 
@@ -67,11 +67,35 @@ class ComputeTests(unittest.TestCase):
             self.assertEqual(s["mem"]["used"], 4300)
             self.assertEqual(s["mem"]["cache"], 1100)
             self.assertEqual(s["mem"]["shared"], 100)
-            self.assertAlmostEqual(s["mem"]["pct"], 60.0)
+            # #422：用量與百分比都以 MemAvailable 計：10000-5500=4500
+            self.assertEqual(s["mem"]["in_use"], 4500)
+            self.assertAlmostEqual(s["mem"]["pct"], 45.0)
             # swap：used=8000-6000-500=1500；cache=500；pct=25
             self.assertEqual(s["swap"]["used"], 1500)
             self.assertEqual(s["swap"]["cache"], 500)
             self.assertAlmostEqual(s["swap"]["pct"], 25.0)
+
+    def test_mem_cache_is_not_counted_as_used(self):
+        # #422：MemFree 很低但多為可回收快取 → 使用率低，且長條內用量與百分比一致
+        mem = sysmon._mem_breakdown({
+            "MemTotal": 20_000_000, "MemFree": 600_000, "MemAvailable": 17_000_000,
+            "Buffers": 1_000_000, "Cached": 15_000_000, "SReclaimable": 1_000_000, "Shmem": 0})
+        self.assertAlmostEqual(mem["pct"], 15.0)
+        line = sysmon.format_stat_lines(
+            {"cpu": None, "mem": mem, "swap": None, "io": None,
+             "net_rx_bps": None, "net_tx_bps": None}, bar_width=24, color=False)[1]
+        self.assertIn("2.86G/19.1G", line)
+        self.assertTrue(line.endswith("15%"))
+
+    def test_mem_without_available_is_unknown(self):
+        # #422：缺 MemAvailable 時顯示 --，不退回 MemFree 算法
+        mem = sysmon._mem_breakdown({"MemTotal": 10000, "MemFree": 4000})
+        self.assertIsNone(mem["pct"])
+        line = sysmon.format_stat_lines(
+            {"cpu": None, "mem": mem, "swap": None, "io": None,
+             "net_rx_bps": None, "net_tx_bps": None}, bar_width=24, color=False)[1]
+        self.assertIn("--/9.77M", line)
+        self.assertTrue(line.endswith("--"))
 
     def test_first_read_none(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,7 +171,7 @@ class MergeStaleTests(unittest.TestCase):
 class FormatTests(unittest.TestCase):
     STATS = {
         "cpu": {"user": 30.0, "nice": 5.0, "system": 10.0, "pct": 45.0},
-        "mem": {"used": 4300, "shared": 100, "buffers": 500, "cache": 1100, "total": 10000, "pct": 60.0},
+        "mem": {"used": 4300, "shared": 100, "buffers": 500, "cache": 1100, "in_use": 4500, "total": 10000, "pct": 45.0},
         "swap": {"used": 1500, "cache": 500, "total": 8000, "pct": 25.0},
         "io": 30.0, "net_rx_bps": 3_400_000.0, "net_tx_bps": 800_000.0,
     }
@@ -158,8 +182,8 @@ class FormatTests(unittest.TestCase):
         self.assertTrue(lines[0].startswith("CPU") and "45%" in lines[0])
         # Mem/Swp：bar 內疊 used/total，百分比在 ] 右側
         self.assertTrue(lines[1].startswith("Mem"))
-        self.assertIn("4.20M/9.77M", lines[1])
-        self.assertTrue(lines[1].rstrip().endswith("60%"))
+        self.assertIn("4.39M/9.77M", lines[1])
+        self.assertTrue(lines[1].rstrip().endswith("45%"))
         self.assertTrue(lines[2].startswith("Swp"))
         self.assertIn("1.46M/7.81M", lines[2])
         self.assertTrue(lines[2].rstrip().endswith("25%"))
