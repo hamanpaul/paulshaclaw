@@ -1,7 +1,7 @@
 # hippo-consumer Specification
 
 ## Purpose
-TBD - created by archiving change memory-extraction-hippo. Update Purpose after archive.
+規範主 repo 如何使用外部記憶套件 `paulsha-hippo`：依賴版本的鎖定方式、允許的 import 範圍、共用的 memory root 契約，以及沒有 systemd 的主機上如何啟動 dream。
 ## Requirements
 ### Requirement: SHA pin 依賴
 主 repo pyproject MUST 以 `paulsha-hippo @ git+https://github.com/hamanpaul/paulsha-hippo@<commit-sha>`（完整 40 字元 commit SHA）宣告依賴；MUST NOT 以 branch 或 tag 作為 pin 來源（tag 僅作人讀標記，hippo repo MUST 設 protected tags）。PyPI 上線後 MUST 轉為 version pin + hash。

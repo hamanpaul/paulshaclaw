@@ -59,5 +59,5 @@ Stage 3 MUST 維持以下跨 stage 邊界：
 
 #### Scenario: Stage 2 邊界符合 memory-governance 契約
 
-- **WHEN** 審查者對照 `openspec/specs/stage2-memory-governance/spec.md` 與本規格
+- **WHEN** 審查者對照 `paulsha-hippo` 的 `stage2-memory-governance` 規格與本規格
 - **THEN** Stage 3 流程 MUST 不宣告直接寫 `knowledge/*`，且 MUST 維持 `inbox -> work-centric -> knowledge` 路徑約束

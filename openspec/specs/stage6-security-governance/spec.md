@@ -1,7 +1,7 @@
 # stage6-security-governance Specification
 
 ## Purpose
-TBD - created by archiving change stage6-baseline. Update Purpose after archive.
+Define the security controls for operator actions: explicit approval for high-risk commands, redaction of secrets, and a tamper-evident audit trail that records every approve and deny decision.
 
 ## Requirements
 
