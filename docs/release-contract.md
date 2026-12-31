@@ -42,7 +42,10 @@
 
 遵循 [Semantic Versioning](https://semver.org/)：`MAJOR.MINOR.PATCH`。
 
-- `0.x.y` 階段：初始開發期，任何 breaking change 可進 `MINOR`；`PATCH` 僅用於向下相容的修正。
+- `0.x.y` 階段（初始開發期）：
+  - `PATCH`：預設。修正、小功能、文件與內部調整，只要向下相容都只跳最後一碼。
+  - `MINOR`：有不相容變更（例如要改設定、改指令或升級 Thala 才能繼續用），或一組大功能完成（例如新增一個操作面）。
+  - 拿不準時用 `PATCH`。一次發版含多項變更時，取其中最高的一級。
 - 目前版本以 `VERSION` / `pyproject.toml` 與 §2.2 一致性 gate 為準；本文件不另維護版本副本。
 - pre-release / build metadata（`-alpha.1` / `+build.5`）暫不使用，待有需求再於本契約增補。
 
