@@ -368,8 +368,8 @@ The Telegram listener SHALL isolate every command handler behind an outermost ex
 - **THEN** the listener MUST NOT swallow it
 
 ### Requirement: Telegram listener is restarted with backoff
-The process that starts the Telegram listener SHALL restart it when it exits with a non-zero status or does not become ready in time. The delay MUST grow from 5 to 30 to at most 120 seconds, and each restart MUST be recorded. A clean exit MUST NOT trigger a restart.
+The process that starts the Telegram listener SHALL restart it when it exits with a non-zero status or does not become ready in time. The first delay MUST default to 5 seconds and MAY be set with `PSC_BOT_BACKOFF_BASE`. Each following delay MUST be six times the previous one, and no delay may exceed 120 seconds. Each restart MUST be recorded. A clean exit MUST NOT trigger a restart.
 
 #### Scenario: Listener keeps failing
-- **WHEN** the listener exits with a non-zero status four times in a row
+- **WHEN** `PSC_BOT_BACKOFF_BASE` is unset or 5 and the listener exits with a non-zero status four times in a row
 - **THEN** the delays between attempts MUST be 5, 30, and 120 seconds
