@@ -1,5 +1,7 @@
 # Claw 薄操作層：有界驗收與停止決議
 
+> **歷史文件**：2026-10-15 的驗收紀錄。文中的 Cortex 已於 Thala M6 退役，編排改由 [paulsha-thala](https://github.com/hamanpaul/paulsha-thala) 負責。系統現況見[架構總覽](05.paulshaclaw-overview-architecture-stages-dependencies-acceptance.md)。
+
 本紀錄完成 [issue 337](https://github.com/hamanpaul/paulshaclaw/issues/337) 的剩餘查核，
 保留 bot／cockpit／通知／診斷入口。Cortex 持有 execution、model 與 completion 權威；
 Claw 只讀取並呈現。安裝與維運的唯一現行契約仍是 [release-contract](../release-contract.md)

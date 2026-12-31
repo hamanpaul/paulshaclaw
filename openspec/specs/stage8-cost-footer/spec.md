@@ -155,19 +155,19 @@ Stage 8 SHALL collect Codex (`cdx`) quota windows from the `token_count` records
 - **THEN** the collector MUST populate `windows.weekly` and leave the 5-hour field as `--`
 
 ### Requirement: Estimated fallback display
-Stage 8 SHALL allow locally observed usage counts of Copilot and agy to be displayed only as estimated fallback when trusted provider data is unavailable. Codex and Claude Code have no estimated fallback. Estimated provider output MUST be visually distinct from fresh and stale trusted output by appending `?` to the provider abbreviation and using the estimated tmux style.
+Stage 8 SHALL allow locally observed usage counts of Copilot and agy to be displayed only as estimated fallback when trusted provider data is unavailable. Codex and Claude Code have no estimated fallback. Estimated provider output MUST be visually distinct from fresh and stale trusted output: Copilot appends `?` to the provider abbreviation, agy prefixes the value with `~`, and both use the estimated tmux style.
 
 #### Scenario: Estimated provider is visibly marked
 - **WHEN** a provider value is derived from locally observed Copilot or agy usage because the trusted source is unavailable
 - **THEN** the provider `source_status` MUST be `estimated`
-- **THEN** the footer MUST append `?` to the provider abbreviation, such as `cpt?` or `agy?`
+- **THEN** the footer MUST mark the value as estimated, such as `cpt? 724` or `agy ~120`
 - **THEN** the estimated value MUST use the configured estimated style instead of the normal low/warning/critical quota style
 
 #### Scenario: Trusted refresh replaces estimated data
 - **WHEN** a provider previously rendered estimated data
 - **AND** a later refresh obtains trusted provider data
 - **THEN** the new snapshot MUST use the trusted provider data
-- **THEN** the footer MUST remove the `?` marker for that provider
+- **THEN** the footer MUST remove the estimated marker for that provider
 
 ### Requirement: Cost cache state permissions
 Stage 8 SHALL create and maintain the cost cache directory with owner-only permissions on POSIX systems. Snapshot and lock files MUST NOT require group or world access.
