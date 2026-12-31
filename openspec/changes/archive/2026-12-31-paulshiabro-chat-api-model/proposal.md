@@ -1,3 +1,5 @@
+> 2026-12-31 封存：聊天後端已移除，改由 `agent-conversation-routing` 處理，delta 未套用。原因見 `close-remaining-proposals`。
+
 ## Why
 
 PaulShiaBro Stage 1 currently treats every Telegram text message as a slash command, so ordinary operator conversation returns an unsupported-command error. The local vLLM endpoint is now verified healthy, making it practical to add API-model-backed conversation without changing the existing command surface.

@@ -1,3 +1,5 @@
+> 2026-12-31 封存：#201 Stage A 已完成，長效檢查改由上游 R-21 負責，delta 未套用。原因見 `close-remaining-proposals`。
+
 ## Why
 
 repo 已 PUBLIC，但 tracked 檔殘留去識別化資訊（21 命中 / 12 檔，見 #201；含內網 FQDN、供應商名、個人工作樹目錄名），且 policy engine R-21 因 tier 未宣告從未掃描本 repo——洩漏面每天擴大，違反 AI-SEC-001 紅線。

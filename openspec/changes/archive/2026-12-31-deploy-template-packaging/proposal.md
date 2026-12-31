@@ -1,3 +1,5 @@
+> 2026-12-31 封存：已完成，需求併入 `stage7`。原因見 `close-remaining-proposals`。
+
 ## Why
 
 Stage 7 deploy templates are release assets, but source-tree success alone does not prove that

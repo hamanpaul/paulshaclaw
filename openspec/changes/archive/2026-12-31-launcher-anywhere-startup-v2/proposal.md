@@ -1,3 +1,5 @@
+> 2026-12-31 封存：已完成，仍有效的需求併入 `stage7` 與 `stage1-core-runtime`；Cortex manager 相關需求已失效。原因見 `close-remaining-proposals`。
+
 ## Why
 
 The pipx-installed `paulshaclaw 0.2.7` resolves through the correct console entry
