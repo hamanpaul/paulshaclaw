@@ -15,7 +15,7 @@ description: Use when adding a new agent CLI to paulshaclaw footer and cockpit u
 2. 只輸出平台真正有的視窗。沒有 5h 就走週池段 `name wk:N%(reset)`，不要印 `5h:--`。逾時仍顯示數字並在名稱後加 `~`；沒有可用行才是 `wk:--`。
 3. footer 與 cockpit 都吃同一份 snapshot。cockpit 帶 ANSI，測試先剝色再比對文字。
 4. 新 provider 若預設 enabled，所有會呼叫 `collect_all(CostConfig())` 的測試都要明確關掉，否則會讀到開發機的活日誌。
-5. 一起改：config、collector、degraded snapshot、enabled filter、`_FOOTER_PROVIDERS`、TUI 選項、sample yaml、README。`--footer` 沒點到這個名字時要寫入 `enabled: false`。家目錄預設走 `paths.home_path()`，cost config 不得呼叫 `Path.home()`。
+5. 一起改：config、collector、degraded snapshot、enabled filter、`_FOOTER_PROVIDERS`、TUI 選項、sample yaml、`docs/cost-footer.md`。`--footer` 沒點到這個名字時要寫入 `enabled: false`。家目錄預設走 `paths.home_path()`，cost config 不得呼叫 `Path.home()`。
 6. 既有 spec 若寫「全部 N 個 provider」，把句子改成仍然為真。不要為了這件事新開一個未完成的 OpenSpec change。
 
 ## 筆記與 session（paulsha-hippo）

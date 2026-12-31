@@ -1,5 +1,7 @@
 # Phase D Canary Runbook（#123）
 
+> **歷史文件**：這份內容描述的 `paulshaclaw.coordinator` 已於 2026-07-08 移出本 repo，並隨 `paulsha-cortex` 退役，指令不能執行。編排改由 [paulsha-thala](https://github.com/hamanpaul/paulsha-thala) 負責。
+
 trivial 有界 `dispatch:auto` slice 端到端跑一輪，shadow 觀測 dispatch→headless→完成偵測→manifest。本機 log 觀測（relay→Telegram 留 #120）。
 
 ## 前置

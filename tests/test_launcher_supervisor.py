@@ -106,7 +106,7 @@ def test_run_returns_signal_exit_code_when_cockpit_is_terminated(tmp_path: Path,
 def test_run_fails_closed_without_cockpit_when_telegram_is_not_ready(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """README §A：Telegram 未就緒＝印出原因、exit 1，不起 cockpit。"""
+    """docs/install.md §A：Telegram 未就緒＝印出原因、exit 1，不起 cockpit。"""
     _stub_startup(monkeypatch, tmp_path)
     monkeypatch.setattr(supervisor, "telegram_gate", lambda: True)
     monkeypatch.setenv("PSC_RUN_ROOT", str(tmp_path / "run"))
@@ -138,7 +138,7 @@ def test_run_reports_unopenable_start_lock_without_claiming_a_holder(
 
 
 def test_run_starts_cockpit_when_dream_and_cost_exit_early(tmp_path: Path, monkeypatch, capsys) -> None:
-    """README §A：dream／cost 提早退出不擋啟動、不印警告，只看得到各自的 log。"""
+    """docs/install.md §A：dream／cost 提早退出不擋啟動、不印警告，只看得到各自的 log。"""
     _stub_startup(monkeypatch, tmp_path)
     monkeypatch.setenv("TMUX", "/tmp/tmux-test,1,0")
     spawned = _spawn_exited_children(monkeypatch)

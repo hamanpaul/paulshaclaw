@@ -12,7 +12,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LEGACY_PACKAGE = "paulsha" + "_cortex"
 LEGACY_DIST = "paulsha-" + "cortex"
 AGENT_DOCS = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md")
-OPERATOR_DOCS = ("README.md", "docs/release-contract.md", "docs/ops/recovery.md", "docs/ops/space-monitor.md")
+OPERATOR_DOCS = (
+    "README.md",
+    "docs/install.md",
+    "docs/usage.md",
+    "docs/deploy-runbook.md",
+    "docs/release-contract.md",
+    "docs/ops/recovery.md",
+    "docs/ops/space-monitor.md",
+)
 
 #: import、`python -m`、安裝舊套件，或安裝它的服務；停用與移除的說明不在此列。
 _LEGACY_USE = re.compile(
@@ -34,8 +42,9 @@ def test_docs_never_tell_users_to_run_the_legacy_plane(relpath: str) -> None:
     assert _LEGACY_USE.findall(_read(relpath)) == []
 
 
-def test_readme_tells_existing_machines_to_disable_the_legacy_units() -> None:
-    section = _read("README.md").split("### D. ", 1)[1].split("\n### ", 1)[0]
+def test_install_guide_tells_existing_machines_to_disable_the_legacy_units() -> None:
+    assert "docs/install.md" in _read("README.md")
+    section = _read("docs/install.md").split("\n## D. ", 1)[1].split("\n## ", 1)[0]
     disable = (
         "systemctl --user disable --now cortex-manager.timer cortex-manager.service cortex-monitor.service"
     )

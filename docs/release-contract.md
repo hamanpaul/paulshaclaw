@@ -114,7 +114,7 @@
 使用者從 Release artifact 安裝（`pip install <wheel>`）。不發布到 PyPI 或其他 registry。
 
 **End-user 系統前置含 `git`（#325）**：§5.2 的 `git+<url>@<SHA>` direct reference 讓 pip 在安裝
-wheel 時必須呼叫系統 `git` binary；README §A 前置段與 pipx 段須明列 `git`，release notes／安裝說明
+wheel 時必須呼叫系統 `git` binary；install.md §A 前置段與 pipx 段須明列 `git`，release notes／安裝說明
 不得只寫「pip 會自動拉 hippo」而省略此前置。
 
 ### 5.2 實測依據
@@ -156,7 +156,7 @@ hippo 的 package publication，不在本 umbrella 內隱性擴張。
 
 ### 6.1 現行安裝身分與唯讀 smoke
 
-README 的 release wheel 安裝入口與本契約合為 current install/operation authority。
+README 與 [install.md](install.md) 的 release wheel 安裝入口與本契約合為 current install/operation authority。
 依實際 package manager 選一個 interpreter，勿從 sibling checkout 猜路徑：
 
 ```bash
@@ -164,7 +164,7 @@ README 的 release wheel 安裝入口與本契約合為 current install/operatio
 command -v paulshaclaw
 readlink -f "$(command -v paulshaclaw)"
 psc_install_python="$(pipx environment --value PIPX_LOCAL_VENVS)/paulshaclaw/bin/python"
-# 若使用 README 的手動 venv，改設：
+# 若使用 install.md 的手動 venv，改設：
 # psc_install_python="$HOME/.venv-paulshaclaw/bin/python"
 
 # -I 排除 checkout / PYTHONPATH；-B 不寫 bytecode。
@@ -189,10 +189,10 @@ print("thala:", view.state, "open:", view.open_count, "protocol:", view.supporte
 PY
 ```
 
-狀態查詢走 Thala 的唯讀 consumer socket，執行前先設 `PSC_THALA_CONSUMER_SOCKET`（見 README §E）。
+狀態查詢走 Thala 的唯讀 consumer socket，執行前先設 `PSC_THALA_CONSUMER_SOCKET`（見 install.md §E）。
 `thala: ok` 表示連得上且協定相容；`not_configured`、`unavailable`、`incompatible` 或 `degraded`
-依 README §E 診斷（含所需的 Thala 版本）。`paulsha-cortex absent: False` 表示這個 venv 還留著舊版的
-套件，依 README §D 停用舊 units 並移除。上例刻意不輸出 claim 內容、environment、token 或帳號資訊；
+依 install.md §E 診斷（含所需的 Thala 版本）。`paulsha-cortex absent: False` 表示這個 venv 還留著舊版的
+套件，依 install.md §D 停用舊 units 並移除。上例刻意不輸出 claim 內容、environment、token 或帳號資訊；
 分享結果時將家目錄匿名化。
 
 bot 的 `/manager status` 是聊天命令，與上例查同一個 socket；`psc coordinator|deck|monitor` 已退役，
@@ -384,7 +384,7 @@ rm -f ~/.config/paulshaclaw/demo-agent.secret.env \
 
 清理前請先確認該 instance 確非你實際使用的部署；若有意保留的 state/secret 內容，
 先備份再刪。`~/.agents/core/runtime/cortex-manager.env` 是 Thala M6 前舊治理平面的設定，
-`scripts/start.sh` 已不再讀寫它（#285 問題 B 隨之消失）；舊 units 的停用步驟見 README §D。
+`scripts/start.sh` 已不再讀寫它（#285 問題 B 隨之消失）；舊 units 的停用步驟見 install.md §D。
 
 ### 8.9 template 預檢、失敗報告與 installed-wheel 邊界（#326）
 
@@ -493,6 +493,6 @@ lock 檔：`paulshaclaw-start.lock`，路徑解析順序 `PSC_START_LOCK` >
   實例由「拒絕啟動」改為呼叫共用模組 `-m paulshaclaw.launcher.lock takeover`
   接管後重取鎖。
 - cortex fallback 與它的 degraded 啟動規則（#346）隨 Thala M6 移除。Thala 連不上時 operator
-  shell 照常啟動，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded（README §E）。
+  shell 照常啟動，cockpit JOBS 與 `/manager status` 顯示「未設定」或 degraded（install.md §E）。
 - release 路徑的 fail-closed 條款（start lock 接管、telegram 半套設定或未在期限內就緒、
   `run_cockpit` 缺 TMUX_PANE）不變；dream 與 cost 提早退出不擋啟動，只記在各自的 log。
