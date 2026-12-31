@@ -7,6 +7,19 @@ and this project adheres to Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-31
+
+需要的 Thala 版本不變：v0.0.2 以上。沒有 Thala 也能使用，JOBS 會顯示未設定。
+
+### Changed
+- 封存最後 6 個停滯的 OpenSpec 提案。已上線但沒有規格的行為補進現行規格：安裝回歸測試、部署範本封裝、launcher 啟動形式、Telegram listener 的例外隔離與重啟。
+- 結清 5 個停滯的 OpenSpec 提案：移除 2 個與已封存版本重複的 `-v2` 提案，封存 3 個已完成或已移走的提案；`stage7` 補上常駐 unit 重啟設定與部署驗證兩條需求。
+- OpenSpec 更正 agy 估算值的標示方式（`agy ~120`，不是 `agy?`）；`docs/research/` 的 7 份早期研究與驗收紀錄加上歷史說明，並指向架構總覽。
+- 版號規則調整：`0.x.y` 階段的小功能也只跳最後一碼，`MINOR` 只用於不相容變更或一組大功能完成。
+
+### Fixed
+- Mem 的用量與百分比改依 `MemAvailable` 計算，系統快取不再算成已使用，與 Telegram 記憶體告警的標準一致。
+
 ## [0.6.0] - 2026-12-31
 
 需要的 Thala 版本：v0.0.2 以上（monitor 協定 3、唯讀 consumer socket，以及 `tables` 與 `table_rows` 查詢），已用 v0.0.5 實測；v0.0.1 連不上。沒有 Thala 也能使用，JOBS 會顯示未設定。
