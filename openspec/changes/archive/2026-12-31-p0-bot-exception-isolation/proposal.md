@@ -1,3 +1,5 @@
+> 2026-12-31 封存：#196 已完成並關閉，需求併入 `stage1-core-runtime`。原因見 `close-remaining-proposals`。
+
 ## Why
 
 `bot/listener.py` 任一 command handler 丟未知例外會殺死整個 poll loop 且無自動重生（#196，實際發生 32h 遠端停擺）——單一指令的失敗域不應是整個 listener，違反 repo 的 fail-close／失敗域分離原則。
