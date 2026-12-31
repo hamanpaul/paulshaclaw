@@ -122,7 +122,11 @@ def _cpu_breakdown(prev_cpu, cur_cpu):
 
 
 def _mem_breakdown(mem: dict):
-    """htop 記憶體分段（kB）：used/shared/buffers/cache/total 與 pct（非 free 佔比）。缺欄回 None。"""
+    """htop 記憶體分段（kB）：used/shared/buffers/cache/total，另附 in_use 與 pct。缺欄回 None。
+
+    in_use/pct 以 MemAvailable 計（可回收快取不算已使用，#422），與記憶體告警同標準；
+    缺 MemAvailable 時兩者為 None → 顯示 '--'，不退回 MemFree 以免誤報。
+    """
     mt, mf = mem.get("MemTotal"), mem.get("MemFree")
     if not mt or mf is None:
         return None
@@ -130,8 +134,11 @@ def _mem_breakdown(mem: dict):
     shmem = mem.get("Shmem", 0)
     cache = max(0, mem.get("Cached", 0) + mem.get("SReclaimable", 0) - shmem)
     used = max(0, mt - mf - buffers - cache - shmem)
+    available = mem.get("MemAvailable")
+    in_use = None if available is None else max(0, mt - available)
     return {"used": used, "shared": shmem, "buffers": buffers, "cache": cache,
-            "total": mt, "pct": (mt - mf) / mt * 100.0}
+            "in_use": in_use, "total": mt,
+            "pct": None if in_use is None else in_use / mt * 100.0}
 
 
 def _swap_breakdown(mem: dict):
@@ -297,8 +304,8 @@ def format_stat_lines(stats: dict, *, bar_width: int = 12, color: bool | None = 
     io = stats.get("io")
     io_segs = [(io / 100, _hue(io))] if io is not None else []
 
-    # Mem/Swp 疊實際用量 used/total（htop 風）；CPU/I/O 疊百分比。
-    mem_txt = f"{_human_kb(mem['used'])}/{_human_kb(mem['total'])}" if mem else "--"
+    # Mem 疊 in_use/total（與百分比同算法）、Swp 疊 used/total；CPU/I/O 不疊字。
+    mem_txt = f"{_human_kb(mem['in_use'])}/{_human_kb(mem['total'])}" if mem else "--"
     swap_txt = f"{_human_kb(swap['used'])}/{_human_kb(swap['total'])}" if swap else "--"
 
     return [
